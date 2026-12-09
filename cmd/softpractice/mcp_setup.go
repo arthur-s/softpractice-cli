@@ -46,7 +46,7 @@ func mcpSetupCommand(ctx context.Context, args []string, output, errorOutput io.
 	entry, err := json.Marshal(struct {
 		Command string   `json:"command"`
 		Args    []string `json:"args"`
-	}{executable, []string{"mcp", "connect"}})
+	}{executable, []string{"mcp"}})
 	if err != nil {
 		return err
 	}
@@ -86,14 +86,17 @@ func mcpSetupCommand(ctx context.Context, args []string, output, errorOutput io.
 
 // mcpSetupExecutable is the native program, not the npm wrapper that started
 // it: a desktop client may find neither the wrapper nor Node.js on its PATH.
+// On macOS, keeping os.Executable() without EvalSymlinks preserves Homebrew
+// shims across upgrades; on Linux, /proc/self/exe is resolved by the kernel.
 func mcpSetupExecutable(ctx context.Context) (string, error) {
 	executable, err := os.Executable()
 	if err != nil {
 		return "", err
 	}
-	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
-		executable = resolved
+	if absolute, err := filepath.Abs(executable); err == nil {
+		executable = absolute
 	}
+	executable = filepath.Clean(executable)
 	if strings.Contains(executable, string(filepath.Separator)+"go-build") {
 		return "", errors.New(text(ctx,
 			"программа запущена через go run из временной папки; собери или установи CLI",
@@ -317,6 +320,6 @@ func printMCPSetupTarget(ctx context.Context, executable string, output io.Write
 
 func printMCPSetupNextStep(ctx context.Context, output io.Writer) {
 	fmt.Fprintln(output, text(ctx,
-		"Запусти softpractice mcp в папке урока или softpractice mcp --project DIR и оставь терминал открытым. При смене проекта останови сервер и запусти его в новой папке, затем повтори запрос. Перезапускать MCP-клиент или повторять setup не нужно.",
-		"Run softpractice mcp in the lesson folder or softpractice mcp --project DIR and keep the terminal open. To switch projects, stop the server and start it in the new folder, then repeat the request. Restarting the MCP client or repeating setup is unnecessary."))
+		"Войди через softpractice login и скачай проект командой softpractice starter, если ещё не делал этого. Запускать отдельный сервер или держать терминал открытым не нужно — клиент сам поднимет MCP-сервер, в том числе после перезагрузки компьютера.",
+		"Sign in with softpractice login and download a project with softpractice starter if you have not yet. You do not need to run a separate server or keep a terminal open — the client starts the MCP server automatically, including after a reboot."))
 }

@@ -249,9 +249,6 @@ func run(
 	case "open":
 		return openCurrent(ctx, client, "", remaining[1:], output, errorOutput)
 	case "mcp":
-		if len(remaining) > 1 && remaining[1] == "status" {
-			return mcpStatusCommand(ctx, remaining[2:], output, errorOutput)
-		}
 		if len(remaining) > 1 && remaining[1] == "remove" {
 			return mcpRemoveCommand(ctx, remaining[2:], output)
 		}
@@ -264,7 +261,10 @@ func run(
 			settings.Language = languageRussian
 			ctx = withSettings(ctx, settings)
 		}
-		return mcpCommand(ctx, client, remaining[1:], input, output, errorOutput)
+		return mcpCommand(ctx, client, remaining[1:], mcpServerOptions{
+			apiURLFlag:   *apiURL,
+			languageFlag: languageOverride,
+		}, input, output, errorOutput)
 	default:
 		return usageError{message: fmt.Sprintf(text(ctx, "неизвестная команда %q", "unknown command %q"), remaining[0])}
 	}
@@ -320,6 +320,7 @@ func projectCommand(
 	if err != nil {
 		return err
 	}
+	recordKnownProject(ctx, absoluteTarget)
 	fmt.Fprintf(output, text(ctx,
 		"Связанный проект восстановлен: %s\n",
 		"Linked project restored: %s\n"), absoluteTarget)
@@ -598,6 +599,7 @@ func downloadStarter(ctx context.Context, client *learnercli.Client, args []stri
 	if err := os.Rename(stage, target); err != nil {
 		return fmt.Errorf("place starter project: %w", err)
 	}
+	recordKnownProject(ctx, target)
 	fmt.Fprintf(output, text(ctx, "Проект starter создан: %s\n", "Starter project created: %s\n"), target)
 	fmt.Fprintln(output, text(ctx,
 		"Локальный базовый Git commit готов. Это новый проект: не изменяйте прежнюю папку урока. Внесите изменения, проверьте `git diff`, сделайте commit и выполните `softpractice submit`.",
@@ -672,6 +674,7 @@ func updateProject(ctx context.Context, client *learnercli.Client, args []string
 	if err != nil {
 		return err
 	}
+	recordKnownProject(ctx, plan.Root)
 	return useCases.ApplyUpdate(ctx, plan, output)
 }
 
@@ -1346,6 +1349,7 @@ func status(
 	if err != nil {
 		return err
 	}
+	recordKnownProject(ctx, snapshot.Repository.Root)
 	if *jsonOutput {
 		return writeStatusJSON(ctx, output, snapshot)
 	}
@@ -1476,6 +1480,7 @@ func submit(
 		return err
 	}
 	defer prepared.Close()
+	recordKnownProject(ctx, prepared.Repository.Root)
 	repository, link, workspace := prepared.Repository, prepared.Link, prepared.Workspace
 	fmt.Fprintf(
 		human,

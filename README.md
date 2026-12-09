@@ -89,8 +89,7 @@ softpractice update
 | `softpractice submissions` | Show the recent submissions of the lesson |
 | `softpractice update` | Apply the transition to the next lesson, or move to a newer version of the current lesson (replaces only lesson files, never yours; optional until the lesson ends) |
 | `softpractice open` | Open the task, material, or latest result in the browser |
-| `softpractice mcp` | Run the optional local MCP lesson server for MCP clients |
-| `softpractice mcp status` | Check the running MCP lesson server and its project |
+| `softpractice mcp` | Optional local stdio MCP server (started automatically by MCP clients) |
 | `softpractice mcp setup` | Built-in MCP setup shortcut for `claude-desktop` or `codex-desktop` |
 | `softpractice mcp remove` | Remove the MCP entry from `claude-desktop` or `codex-desktop` settings |
 | `softpractice project restore` | Restore a project from the latest usable revision |
@@ -197,15 +196,17 @@ Use `softpractice mcp` primarily when:
 ### 1. Connect your client
 
 Install the CLI first (see [Install](#install)). No lesson project is needed for
-this step. Choose the option that fits your client:
+this step. You do not need to start a separate server or keep a terminal open —
+the client spawns and stops `softpractice mcp` over stdio automatically
+(including after a reboot). Choose the option that fits your client:
 
 **Option A — Prompt your agent (easiest for any coding agent):**
 
 ```text
 Register a stdio MCP server named `softpractice` in your MCP configuration:
 - command: `softpractice` (or the full path from `which softpractice` / `where softpractice` if the client does not inherit the shell PATH)
-- args: `["mcp", "connect"]`
-Keep all other settings intact and do not start the lesson server yourself. Tell me if I need to restart the client, and remind me to run `softpractice mcp` in my lesson project directory (or `softpractice mcp --project <path>`).
+- args: `["mcp"]`
+Keep all other settings intact and let me know if I need to restart the client.
 ```
 
 **Option B — Desktop shortcut (Claude Desktop / Codex Desktop):**
@@ -219,7 +220,10 @@ softpractice mcp setup claude-desktop
 softpractice mcp setup codex-desktop
 ```
 
-To remove the entry later (without stopping a running lesson server):
+`mcp setup` registers the CLI's native executable path and `["mcp"]` (supports
+`--print` to inspect the generated JSON/TOML without writing).
+
+To remove the entry later:
 
 ```bash
 softpractice mcp remove claude-desktop
@@ -227,90 +231,77 @@ softpractice mcp remove claude-desktop
 softpractice mcp remove codex-desktop
 ```
 
-Both commands register the CLI's native executable path and `["mcp", "connect"]`,
-preserve other settings, and back up the previous file as `.bak` (see
-`softpractice help mcp` or the [MCP usage guide](docs/mcp.md) for `--print` and
-config file paths).
+Both `mcp setup` and `mcp remove` preserve other settings and back up the
+previous file as `.bak` (see `softpractice help mcp` or the
+[MCP usage guide](https://github.com/arthur-s/softpractice-cli/blob/main/docs/mcp.md)
+for details).
 
 **Option C — Manual setup (universal stdio contract):**
 
 Any MCP-compatible client connects using the same stdio contract (`command`:
-`softpractice` or its full executable path, `args`: `["mcp", "connect"]`; if
-your client lets you configure a tool timeout, `180` seconds is recommended):
+`softpractice` or its full executable path, `args`: `["mcp"]`; if your client
+lets you configure a tool timeout, at least `180` seconds is recommended):
 
 ```json
 {
   "mcpServers": {
     "softpractice": {
       "command": "softpractice",
-      "args": ["mcp", "connect"]
+      "args": ["mcp"]
     }
   }
 }
 ```
 
-### 2. Start the lesson server
+**Upgrading from v0.2.x:** the separate local lesson server and
+`softpractice mcp status` are no longer needed — stop any old terminal running
+`softpractice mcp`. Existing `args: ["mcp", "connect"]` configs keep working as
+a compatible alias (or re-run `softpractice mcp setup <client>` to update to
+`["mcp"]`). For Desktop clients, run `softpractice status` once inside an
+existing v0.2.x project folder (or mention its path in chat) to register it.
 
-Sign in, then start the local lesson server for a Git project downloaded with
-`softpractice starter` or restored with `softpractice project restore`:
+### 2. How MCP selects a lesson project
 
-```bash
-softpractice login
-cd /path/to/your/lesson-project
-softpractice mcp
-```
+Sign in (`softpractice login`) and download a project (`softpractice starter`)
+or restore one (`softpractice project restore`). No extra files are needed
+inside lesson projects — the CLI relies on the existing
+`.softpractice/project.json`.
 
-Or pass the project path from any folder:
+- **One shared workspace folder:** you can open a single parent folder (for
+  example `~/softpractice-work/`) in your coding harness and download lesson
+  projects into it. When one linked project is inside, MCP picks it
+  automatically; when several exist, mention the folder name or `project_id` in
+  chat and the agent passes it in the optional `project` tool argument (or
+  inspects available projects with `projects`).
+- **Opening a lesson folder directly:** when the client starts inside a linked
+  lesson folder, every tool works without passing `project`. Multiple practicum
+  windows can run in parallel without conflict.
+- **Desktop clients (Claude Desktop, global Codex Desktop):** CLI project
+  commands (`starter`, `project restore`, `status`, `submit`, `update`)
+  automatically record the project path in a user-level registry next to
+  `config.json`, so Desktop clients find projects even after a reboot. You can
+  also give the agent a folder path directly in chat.
+- **Strict pinning (optional):** passing `--project DIR` to `softpractice mcp`
+  pins the server to that single folder and blocks switching via the `project`
+  tool parameter.
 
-```bash
-softpractice mcp --project /path/to/your/lesson-project
-```
-
-Keep this terminal open. Why is a separate lesson server needed?
-
-- **Project scoping and validation:** only `softpractice mcp` startup selects
-  the active Git repository and verifies its SoftPractice project link. MCP
-  tool calls cannot switch folders, and the server uses the CLI's saved sign-in
-  without starting a browser sign-in flow itself.
-- **Decoupled lifecycle:** your MCP client spawns and owns
-  `softpractice mcp connect` over stdio on macOS, Linux, and Windows (no
-  background daemon or startup service is installed). You can start, stop, or
-  restart `softpractice mcp` without restarting your MCP client, then repeat
-  the request (pending confirmations become invalid on restart).
-- **Local-only security:** the lesson server listens only on `127.0.0.1:39473`
-  (not an HTTP URL) and requires a random per-run key saved in the CLI's user
-  configuration folder. Both processes must run on the same computer under the
-  same user and share `SOFTPRACTICE_CONFIG_DIR` if it is set.
-
-Only one lesson server can run at a time. To switch projects, stop it with
-Ctrl+C and start it in the other lesson folder — no reconfiguration or client
-restart is needed. `softpractice mcp` always starts the local server, including
-with redirected stdin or in the background; setup never accepts `--project`.
-
-Check which lesson server is running from any folder (no project or sign-in
-needed):
-
-```bash
-softpractice mcp status
-softpractice mcp status --json
-```
-
-`status` checks a live connection (a stale key file is not treated as running;
-a stopped server returns `not_running`) and reports the lesson server, not the
-client's `mcp connect` process. Press Ctrl+C in the server's terminal to stop
-it.
+The server initializes and lists tools cleanly even in an empty folder before
+any project is downloaded, avoiding startup connection errors in MCP clients.
 
 ### 3. Using the server
 
-The server exposes nine tools. Ask the agent in ordinary language; it chooses
+The server exposes ten tools. Ask the agent in ordinary language; it chooses
 the tool and passes structured arguments. These are MCP tool names, not slash
-commands. See the [MCP usage guide](docs/mcp.md) for example requests, exact
-parameters, the lesson workflow, and troubleshooting.
+commands. See the
+[MCP usage guide](https://github.com/arthur-s/softpractice-cli/blob/main/docs/mcp.md)
+for example requests, exact parameters, the lesson workflow, and
+troubleshooting.
 
 | Tool | What it does |
 | --- | --- |
-| `status` | Project state and `next_actions`, each naming the tool to call next or a page for you |
-| `task` | The assignment of the lesson in this folder |
+| `projects` | List discovered lesson projects (current directory, immediate subfolders, and CLI-saved projects) |
+| `status` | Project state, `project_path`, and `next_actions`, each naming the tool to call next or a page for you |
+| `task` | The assignment of the selected lesson project |
 | `material` | The theory material; `lesson_id` for another lesson |
 | `hints` | The hints you have already opened |
 | `check` | Run the public checks on the working tree |
@@ -320,7 +311,9 @@ parameters, the lesson workflow, and troubleshooting.
 | `update` | Apply the lesson update, after you confirm the list of files it changes |
 
 The task and the material are also available as the resources
-`softpractice://lesson/task` and `softpractice://lesson/material`.
+`softpractice://lesson/task` and `softpractice://lesson/material` when a single
+project resolves automatically (or via `--project`). With multiple projects, use
+the `task` and `material` tools with `project`.
 
 What the server leaves to you:
 
@@ -348,9 +341,11 @@ for example `login_required` asks you to run `softpractice login`.
 
 Tool names and descriptions are in English, for the model. Messages meant for
 you, such as the confirmation and error messages, use the CLI language (see
-below); when no language is configured, the MCP server uses Russian, the
-language of the course. To change it, set `SOFTPRACTICE_LANGUAGE` in the
-server's `env` in the client configuration, or pass `--lang en` before `mcp`.
+below); when no language or `ru`/`en` system locale is set, the MCP server uses
+Russian, the language of the practicum. To change it, run
+`softpractice set lang en` (picked up without restarting the client), set
+`SOFTPRACTICE_LANGUAGE` in the server's `env` in the client configuration, or
+pass `--lang en` before `mcp`.
 
 ## Language
 

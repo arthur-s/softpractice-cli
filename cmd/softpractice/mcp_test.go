@@ -18,6 +18,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/arthur-s/softpractice-cli/internal/learnercli"
 )
 
 // The protocol versions a client may speak: the current one, where the
@@ -109,7 +111,19 @@ func newMCPLessonAPI(t *testing.T) *mcpLessonAPI {
 func connectMCP(t *testing.T, useCases learnerUseCases, options *mcp.ClientOptions, protocol string) *mcp.ClientSession {
 	t.Helper()
 	ctx := withSettings(context.Background(), runtimeSettings{Language: languageEnglish, WebURL: "https://softpractice.example"})
-	server, err := newMCPServer(ctx, useCases, io.Discard)
+	server, err := newMCPServer(ctx, useCases.client, mcpServerOptions{
+		pinnedProject: useCases.startDirectory,
+		useCasesFn: func(client *learnercli.Client, dir string) learnerUseCases {
+			built := newLearnerUseCases(client, dir)
+			if useCases.now != nil {
+				built.now = useCases.now
+			}
+			if useCases.sleep != nil {
+				built.sleep = useCases.sleep
+			}
+			return built
+		},
+	}, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,9 +207,12 @@ func TestMCPListsTheLessonLoopToolsOnly(t *testing.T) {
 		if strings.Contains(string(schema), "direction") {
 			t.Errorf("tool %s takes a directions parameter: %s", tool.Name, schema)
 		}
+		if tool.Name != "projects" && !strings.Contains(string(schema), `"project"`) {
+			t.Errorf("tool %s does not accept optional project parameter: %s", tool.Name, schema)
+		}
 	}
 	slices.Sort(names)
-	want := []string{"check", "hints", "material", "result", "status", "submissions", "submit", "task", "update"}
+	want := []string{"check", "hints", "material", "projects", "result", "status", "submissions", "submit", "task", "update"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("tools = %v, want %v", names, want)
 	}
@@ -257,7 +274,7 @@ func TestMCPSubmitAsksForConfirmation(t *testing.T) {
 				!strings.Contains(body, `"local_checks":"not_run"`) {
 				t.Fatalf("accepted submit = %s (submissions %d)", body, api.submissions.Load())
 			}
-			if !strings.Contains(shown, "pa-foundation-01 v2") || !strings.Contains(shown, "Commit: ") {
+			if !strings.Contains(shown, "Folder: ") || !strings.Contains(shown, "pa-foundation-01 v2") || !strings.Contains(shown, "Commit: ") {
 				t.Fatalf("confirmation message = %q", shown)
 			}
 		})
@@ -314,7 +331,7 @@ func TestMCPUpdateConfirmsTheFileList(t *testing.T) {
 	if result.IsError || !strings.Contains(body, `"update_kind":"lesson_version"`) {
 		t.Fatalf("update = %s", body)
 	}
-	if !strings.Contains(shown, "replace main.py") || !strings.Contains(shown, "v1 → v2") {
+	if !strings.Contains(shown, "Folder: ") || !strings.Contains(shown, "replace main.py") || !strings.Contains(shown, "v1 → v2") {
 		t.Fatalf("confirmation message = %q", shown)
 	}
 	if content, err := os.ReadFile(filepath.Join(root, "main.py")); err != nil || string(content) != string(refactored) {
@@ -353,25 +370,34 @@ func TestMCPNextActionsNameTools(t *testing.T) {
 		{Code: "wait_result", Command: "softpractice result --wait"},
 		{Code: "stash_changes", Command: "git stash"},
 		{Code: "answer_questions", URL: "https://softpractice.example/submissions/x/result"},
-	})
-	if actions[0].Tool != "submit" || actions[0].Command != "" ||
+	}, "")
+	if actions[0].Tool != "submit" || actions[0].Command != "" || actions[0].Arguments != nil ||
 		actions[1].Tool != "result" || actions[1].Arguments["wait_seconds"] != mcpSuggestedWait ||
 		actions[2].Tool != "" || actions[2].Command != "git stash" ||
 		actions[3].Tool != "" || actions[3].URL == "" {
 		t.Fatalf("next actions = %+v", actions)
 	}
+	scoped := mcpNextActions([]nextAction{
+		{Code: "submit", Command: "softpractice submit --wait"},
+		{Code: "wait_result", Command: "softpractice result --wait"},
+		{Code: "stash_changes", Command: "git stash"},
+	}, "pa-foundation")
+	if scoped[0].Arguments["project"] != "pa-foundation" ||
+		scoped[1].Arguments["project"] != "pa-foundation" ||
+		scoped[1].Arguments["wait_seconds"] != mcpSuggestedWait ||
+		scoped[2].Arguments != nil {
+		t.Fatalf("scoped next actions = %+v", scoped)
+	}
 }
 
-// Even piped protocol input cannot bypass project validation or select another
-// transport: mcp always starts the local lesson server.
-func TestMCPCommandRejectsUnlinkedProjectBeforeProtocol(t *testing.T) {
+func TestMCPCommandRejectsMissingPinnedProjectDirectory(t *testing.T) {
 	t.Setenv(configDirectoryEnv, t.TempDir())
 	t.Setenv("SOFTPRACTICE_CREDENTIALS_DIR", t.TempDir())
 	t.Setenv("SOFTPRACTICE_API_URL", "http://127.0.0.1:9")
 	var output, errorOutput lockedBuffer
-	input := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
-	err := run(context.Background(), []string{"mcp", "--project", t.TempDir()}, input, &output, &errorOutput)
-	if err == nil || !strings.Contains(err.Error(), "--project") || output.String() != "" {
-		t.Fatalf("unlinked project: %v, stdout=%s", err, output.String())
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	err := run(context.Background(), []string{"mcp", "--project", missing}, strings.NewReader(""), &output, &errorOutput)
+	if err == nil || output.String() != "" {
+		t.Fatalf("missing pinned project: %v, stdout=%s", err, output.String())
 	}
 }

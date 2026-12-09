@@ -44,7 +44,7 @@ func TestCodexSetupPreservesSettingsAndUpdatesExecutable(t *testing.T) {
 	}
 	server := config["mcp_servers"].(map[string]any)[mcpServerName].(map[string]any)
 	if server["command"] != entry["command"] || server["enabled"] != true || server["tool_timeout_sec"] != int64(180) ||
-		!reflect.DeepEqual(server["args"], []any{"mcp", "connect"}) ||
+		!reflect.DeepEqual(server["args"], []any{"mcp"}) ||
 		server["url"] != nil || server["env"].(map[string]any)["SOFTPRACTICE_LANGUAGE"] != "en" ||
 		!reflect.DeepEqual(server["disabled_tools"], []any{"submit"}) {
 		t.Fatalf("server = %#v", server)
@@ -66,7 +66,7 @@ func TestCodexSetupPreservesSettingsAndUpdatesExecutable(t *testing.T) {
 		t.Fatal(err)
 	}
 	server = config["mcp_servers"].(map[string]any)[mcpServerName].(map[string]any)
-	if server["command"] != "/opt/softpractice" || !reflect.DeepEqual(server["args"], []any{"mcp", "connect"}) {
+	if server["command"] != "/opt/softpractice" || !reflect.DeepEqual(server["args"], []any{"mcp"}) {
 		t.Fatalf("updated server = %#v", server)
 	}
 	info, err := os.Stat(path)
@@ -114,6 +114,9 @@ func TestCodexSetupLeavesInvalidOrUnsupportedConfigUntouched(t *testing.T) {
 }
 
 func TestCodexDesktopSetupCommandPrintAndWrite(t *testing.T) {
+	t.Setenv(configDirectoryEnv, t.TempDir())
+	t.Setenv("SOFTPRACTICE_CREDENTIALS_DIR", t.TempDir())
+	t.Setenv("SOFTPRACTICE_API_URL", "http://127.0.0.1:9")
 	t.Setenv("CODEX_HOME", filepath.Join(t.TempDir(), "codex home"))
 	executable := filepath.Join(t.TempDir(), "softpractice")
 	if runtime.GOOS == "windows" {
@@ -135,7 +138,7 @@ func TestCodexDesktopSetupCommandPrintAndWrite(t *testing.T) {
 		t.Fatal("printed an unnecessary parent table")
 	}
 	server := config["mcp_servers"].(map[string]any)[mcpServerName].(map[string]any)
-	if !filepath.IsAbs(server["command"].(string)) || !reflect.DeepEqual(server["args"], []any{"mcp", "connect"}) {
+	if !filepath.IsAbs(server["command"].(string)) || !reflect.DeepEqual(server["args"], []any{"mcp"}) {
 		t.Fatalf("entry = %#v", server)
 	}
 	path, err := codexConfigPath()
@@ -166,7 +169,7 @@ func TestCodexDesktopSetupCommandPrintAndWrite(t *testing.T) {
 			var config struct {
 				Servers map[string]struct{ Args []string } `json:"mcpServers"`
 			}
-			if err := json.Unmarshal(printed, &config); err != nil || !reflect.DeepEqual(config.Servers[mcpServerName].Args, []string{"mcp", "connect"}) {
+			if err := json.Unmarshal(printed, &config); err != nil || !reflect.DeepEqual(config.Servers[mcpServerName].Args, []string{"mcp"}) {
 				t.Fatalf("Claude entry: %s, %v", printed, err)
 			}
 		} else {
@@ -174,14 +177,14 @@ func TestCodexDesktopSetupCommandPrintAndWrite(t *testing.T) {
 			if err := toml.Unmarshal(printed, &config); err != nil {
 				t.Fatal(err)
 			}
-			if args := config["mcp_servers"].(map[string]any)[mcpServerName].(map[string]any)["args"]; !reflect.DeepEqual(args, []any{"mcp", "connect"}) {
+			if args := config["mcp_servers"].(map[string]any)[mcpServerName].(map[string]any)["args"]; !reflect.DeepEqual(args, []any{"mcp"}) {
 				t.Fatalf("Codex args: %v", args)
 			}
 		}
 	}
 	command := exec.Command(executable, "mcp", "setup", "codex-desktop")
 	command.Dir = outside
-	if output, err := command.CombinedOutput(); err != nil || !strings.Contains(string(output), "softpractice mcp --project DIR") {
+	if output, err := command.CombinedOutput(); err != nil || !strings.Contains(string(output), "softpractice login") {
 		t.Fatalf("global setup: %s, %v", output, err)
 	}
 
@@ -201,16 +204,22 @@ func TestCodexDesktopSetupCommandPrintAndWrite(t *testing.T) {
 	}
 	command = exec.Command(executable, "mcp", "setup", "claude-desktop")
 	command.Dir = outside
-	if output, err := command.CombinedOutput(); err != nil || !strings.Contains(string(output), "softpractice mcp --project DIR") {
+	if output, err := command.CombinedOutput(); err != nil || !strings.Contains(string(output), "softpractice login") {
 		t.Fatalf("Claude global setup: %s, %v", output, err)
 	}
 	saved, err := os.ReadFile(filepath.Join(claudeDirectory, "claude_desktop_config.json"))
-	if err != nil || !bytes.Contains(saved, []byte(`"connect"`)) {
+	if err != nil {
+		t.Fatalf("Claude global config read: %v", err)
+	}
+	var claudeConfig struct {
+		Servers map[string]struct{ Args []string } `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(saved, &claudeConfig); err != nil || !reflect.DeepEqual(claudeConfig.Servers[mcpServerName].Args, []string{"mcp"}) {
 		t.Fatalf("Claude global config: %s, %v", saved, err)
 	}
 
 	// Both removal commands use the same isolated desktop settings and need
-	// no lesson project or running server.
+	// no lesson project.
 	for _, client := range []string{"claude-desktop", "codex-desktop"} {
 		command := exec.Command(executable, "mcp", "remove", client)
 		command.Dir = outside
@@ -223,6 +232,12 @@ func TestCodexDesktopSetupCommandPrintAndWrite(t *testing.T) {
 		if removed, err := command.CombinedOutput(); err != nil {
 			t.Fatalf("%s repeated remove: %s, %v", client, removed, err)
 		}
+	}
+	if afterCodex, err := os.ReadFile(path); err != nil || bytes.Contains(afterCodex, []byte("softpractice")) {
+		t.Fatalf("Codex entry remained after remove: %s, %v", afterCodex, err)
+	}
+	if afterClaude, err := os.ReadFile(filepath.Join(claudeDirectory, "claude_desktop_config.json")); err != nil || bytes.Contains(afterClaude, []byte("softpractice")) {
+		t.Fatalf("Claude entry remained after remove: %s, %v", afterClaude, err)
 	}
 
 }

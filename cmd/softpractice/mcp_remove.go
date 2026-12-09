@@ -6,7 +6,7 @@ import (
 	"io"
 )
 
-// Removing a client connection does not stop the lesson server or change it.
+// mcpRemoveCommand removes only the SoftPractice entry from desktop client settings.
 func mcpRemoveCommand(ctx context.Context, args []string, output io.Writer) error {
 	if len(args) != 1 || (args[0] != "claude-desktop" && args[0] != "codex-desktop") {
 		return usage(ctx, "использование: softpractice mcp remove <codex-desktop|claude-desktop>", "usage: softpractice mcp remove <codex-desktop|claude-desktop>")
@@ -38,8 +38,8 @@ func mcpRemoveCommand(ctx context.Context, args []string, output io.Writer) erro
 	fmt.Fprintf(output, text(ctx, "Подключение softpractice удалено из настроек %s: %s\n", "Removed the softpractice connection from the %s settings: %s\n"), client, path)
 	fmt.Fprintf(output, text(ctx, "Прежний файл сохранён: %s\n", "The previous file is saved as %s\n"), backup)
 	fmt.Fprintf(output, text(ctx,
-		"Перезапусти клиент, чтобы применить изменение. Работающий сервер урока можно остановить через Ctrl+C в его терминале. Чтобы подключить MCP снова: softpractice mcp setup %s.\n",
-		"Restart the client to apply the change. Stop the running lesson server with Ctrl+C in its terminal. To reconnect MCP: softpractice mcp setup %s.\n"), args[0])
+		"Перезапусти клиент, чтобы применить изменение. Чтобы подключить MCP снова: softpractice mcp setup %s.\n",
+		"Restart the client to apply the change. To reconnect MCP: softpractice mcp setup %s.\n"), args[0])
 	if args[0] == "codex-desktop" {
 		fmt.Fprintln(output, text(ctx, "Изменение действует на общие настройки Codex Desktop, CLI и расширения IDE. Настройки отдельных проектов могут переопределять их.", "This changes the shared settings of Codex Desktop, CLI, and the IDE extension. Project settings may override them."))
 	}

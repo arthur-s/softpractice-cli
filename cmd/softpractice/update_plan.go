@@ -117,9 +117,9 @@ func prepareProjectUpdate(
 	}
 	defer os.Remove(normalized.Path)
 	if !matchesAcceptedSolution(ctx, repository, normalized.ContentSHA256, update.BaseContentSHA256) {
-		// A non-empty startDirectory means this is the staging copy driven by
-		// `project restore`, not a folder the learner is working in.
-		return updatePlan{}, courseUpdateMismatchError(ctx, repository, update, startDirectory != "")
+		// A non-empty expectedBaseRevisionID means this is the staging copy
+		// driven by `project restore`, not a folder the learner is working in.
+		return updatePlan{}, courseUpdateMismatchError(ctx, repository, update, expectedBaseRevisionID != "")
 	}
 	plan.Kind = updateLessonTransition
 	plan.FromAssignmentID, plan.FromAssignmentVersion = update.FromAssignmentID, update.FromAssignmentVersion

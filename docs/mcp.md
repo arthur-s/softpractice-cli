@@ -10,29 +10,48 @@ confirmations for `submit` and `update`.
 
 Connect any stdio MCP client using the
 [README instructions](../README.md#mcp-server) (`command`: `softpractice`,
-`args`: `["mcp", "connect"]`, or the built-in `softpractice mcp setup`
-shortcuts for `claude-desktop` / `codex-desktop`). On macOS, Linux, and
-Windows, the client starts `softpractice mcp connect` automatically. It
-initializes and lists tools even without a running lesson server; lesson
-requests explain how to start one while keeping the connection active. No
-system service or startup task is installed.
+`args`: `["mcp"]`, or the built-in `softpractice mcp setup` shortcuts for
+`claude-desktop` / `codex-desktop`; the older `["mcp", "connect"]` remains a
+compatible alias). On macOS, Linux, and Windows, the client starts and stops
+`softpractice mcp` automatically over stdio. It initializes and lists tools even
+before any project is downloaded — no separate server, open terminal, or
+post-reboot reconfiguration is required.
 
 For the built-in desktop shortcuts (`softpractice mcp setup` / `remove`):
 Claude Desktop uses `claude_desktop_config.json` (including the Microsoft Store
 path on Windows); Codex uses `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`)
 with a 180-second tool timeout shared across Codex Desktop, CLI, and the IDE
-extension. Both commands preserve other settings, save the previous file as
-`.bak`, support `--print` to inspect the generated JSON/TOML without writing,
-and make repeated `remove` calls safe.
+extension. `mcp setup` supports `--print` to inspect the generated JSON/TOML
+without writing; both `setup` and `remove` preserve other settings and save the
+previous file as `.bak`, and repeated `remove` calls are safe.
 
-The lesson server works with one linked lesson Git project, selected by its
-startup directory or `--project`. Tool calls cannot switch the project folder.
-Run `softpractice mcp` in the lesson folder or pass `--project DIR`, and keep
-the terminal open while working on the lesson. To switch projects, stop the
-lesson server and start it in the other folder. The next request uses the new
-project; restarting the client or repeating setup is unnecessary. Only one
-lesson server can run at a time. It uses local TCP; the client connection
-uses stdio. Pending confirmations become invalid if the lesson server restarts.
+Project selection happens per tool call:
+1. If started with `--project DIR`, the server is strictly pinned to that folder
+   and rejects attempts to target another project (`project_pinned`).
+2. Otherwise, every lesson tool accepts an optional `project` argument — a
+   relative or absolute folder path, or a `project_id`. This fits opening a
+   single parent workspace folder containing several downloaded practicums.
+3. When `project` is omitted, the server checks the current working directory,
+   then its immediate subfolders (by `.softpractice/project.json`), then the
+   user-level registry of projects saved by CLI commands (`starter`,
+   `project restore`, `status`, `submit`, `update`) next to `config.json`. One
+   match is selected automatically; multiple matches return `project_ambiguous`
+   with the list of candidate paths.
+
+Every selected directory is still verified via Git, `.softpractice/project.json`,
+and workspace ownership on the SoftPractice server. `submit` and `update`
+confirmations always display the exact project folder path.
+
+### Upgrading from v0.2.x
+
+- The separate local lesson server and `softpractice mcp status` have been
+  removed; stop any old terminal running `softpractice mcp`.
+- Existing client configs using `args: ["mcp", "connect"]` continue to work as a
+  compatible alias, or you can re-run `softpractice mcp setup <client>` to
+  update them to `["mcp"]`.
+- Projects downloaded with v0.2.x are not yet in `projects.json`: if you use
+  Claude Desktop, run `softpractice status` once inside an existing project
+  folder (or paste its path in chat) so Desktop can discover it.
 
 ## What to ask the agent
 
@@ -44,7 +63,9 @@ when the agent has several sources of information.
 
 | Example request | Tool |
 | --- | --- |
+| “Use SoftPractice MCP to list my available lesson projects.” | `projects` |
 | “Use SoftPractice MCP to show my lesson status and what I should do next.” | `status` |
+| “We are working on the project in clickhouse-analytics — show status and task.” | `status`, `task` with `project` |
 | “Show the current assignment and its requirements.” | `task` |
 | “Show the theory material for this lesson.” | `material` |
 | “Show the material for pa-foundation-01.” | `material` with `lesson_id` |
@@ -67,20 +88,23 @@ some steps need your input on the website.
 
 ## Supported tools and parameters
 
-All parameters are optional. Tools without parameters receive `{}`. The JSON
-examples below are tool arguments, not text to paste into a terminal.
+All parameters are optional. Tools without parameters receive `{}`. Every lesson
+tool (other than `projects`) also accepts an optional `"project"` argument (a
+relative or absolute lesson folder path, or its `project_id`). The JSON examples
+below are tool arguments, not text to paste into a terminal.
 
 | Tool | Arguments | Result and conditions |
 | --- | --- | --- |
-| `status` | `{}` | Account, linked lesson and version, Git HEAD, clean/dirty tree, latest submission, and `next_actions`. Read it first and after each step. |
-| `task` | `{}` | The assignment pinned to the lesson version in this folder; also indicates a pending transition or version update. |
-| `material` | `{"lesson_id":"pa-foundation-01"}` or `{}` | Theory for the specified lesson, or the folder's lesson by default. `material` is `null` if no theory is available. |
-| `hints` | `{}` | Only the hints already opened. `status` is `available`, `exhausted`, or `unavailable`; `url` points to the assignment page. |
-| `check` | `{}` | Runs published public checks on the working tree, including uncommitted changes. Returns `passed`, output, and a failure description when applicable. |
-| `submit` | `{"wait_seconds":45}` or `{}` | Sends committed HEAD after your confirmation. Requires a clean tree and a submittable lesson. Does not run local checks. Returns submission IDs and the result URL; with a wait, also the evaluation or a waiting error. |
-| `result` | `{"submission_id":"<canonical UUID>","wait_seconds":45}` or `{}` | Reads a specified submission, or the latest by default. Returns `ready`, `pending`, or `superseded`. Immediately after a transition, the latest result may belong to the previous lesson (`previous_lesson_id`). |
-| `submissions` | `{}` | Up to five recent submissions of the lesson, newest first. |
-| `update` | `{}` | Applies a pending transition, lesson version update, or missing public checks configuration. Requires a clean tree; shows the file operations for your confirmation and commits the update to Git. |
+| `projects` | `{"directory":"/path/to/work"}` or `{}` | Lists linked lesson projects (`path`, `project_id`, `workspace_id`, `assignment_id`, `assignment_version`, `source`). Without `directory`, scans the current directory, its immediate subfolders, and the CLI's saved list; with `directory`, scans only that folder and its immediate subfolders; with `--project DIR`, returns only the pinned project. Local only (no network). |
+| `status` | `{"project":"my-lesson"}` or `{}` | Account, linked lesson and version, `project_path`, Git HEAD, clean/dirty tree, latest submission, and `next_actions`. Read it first and after each step. |
+| `task` | `{"project":"my-lesson"}` or `{}` | The assignment pinned to the lesson version in the selected folder; also indicates a pending transition or version update. |
+| `material` | `{"lesson_id":"pa-foundation-01"}`, `{"project":"my-lesson"}`, or `{}` | Theory for the specified lesson, or the selected folder's lesson by default. `material` is `null` if no theory is available. |
+| `hints` | `{"project":"my-lesson"}` or `{}` | Only the hints already opened. `status` is `available`, `exhausted`, or `unavailable`; `url` points to the assignment page. |
+| `check` | `{"project":"my-lesson"}` or `{}` | Runs published public checks on the working tree, including uncommitted changes. Returns `passed`, output, and a failure description when applicable. |
+| `submit` | `{"project":"my-lesson","wait_seconds":45}` or `{}` | Sends committed HEAD after your confirmation (showing folder, lesson, and commit). Requires a clean tree and a submittable lesson. Does not run local checks. Returns submission IDs and the result URL; with a wait, also the evaluation or a waiting error. |
+| `result` | `{"submission_id":"<canonical UUID>","wait_seconds":45}` or `{"project":"my-lesson"}` | Reads a specified submission, or the latest by default. Returns `ready`, `pending`, or `superseded`. Immediately after a transition, the latest result may belong to the previous lesson (`previous_lesson_id`). |
+| `submissions` | `{"project":"my-lesson"}` or `{}` | Up to five recent submissions of the lesson, newest first. |
+| `update` | `{"project":"my-lesson"}` or `{}` | Applies a pending transition, lesson version update, or missing public checks configuration. Requires a clean tree; shows the folder and file operations for your confirmation and commits the update to Git. |
 
 `wait_seconds` is an integer from **0 to 600**. Omitting it or using `0` returns
 without waiting for the evaluation. Use a value below your client's tool
@@ -99,8 +123,9 @@ The assignment and theory are also available as Markdown resources:
 - `softpractice://lesson/task`
 - `softpractice://lesson/material`
 
-Resource access depends on the client. The `task` and `material` tools provide
-the same content without requiring a resource browser.
+Resource access depends on the client. Static resources have no parameters and
+work when a single project resolves automatically (or via `--project`). With
+multiple projects, use the `task` and `material` tools with `project`.
 
 ## A lesson session
 
@@ -136,10 +161,11 @@ separate shell tools.
 
 | Symptom or code | What to do |
 | --- | --- |
-| `lesson_server_not_running` | Start `softpractice mcp` in the lesson folder or pass `--project DIR`, then repeat the request. No client restart is needed. |
-| `lesson_server_unavailable` | Run `softpractice mcp status` in a terminal to diagnose the local connection. |
-| Server does not start | Check that the client can find the installed CLI; use its executable's full path if needed. Check `--project` points to an existing folder. |
-| `not_git_repository` or `project_not_linked` | Select the lesson Git project, not the parent directory. Download or restore the project with the CLI if needed. |
+| `project_not_found` | Download a project with `softpractice starter` (or restore with `softpractice project restore`), or pass the project folder path in the `project` argument. |
+| `project_ambiguous` | Multiple lesson projects were found. Pick the target path from the `projects` field and pass it in the `project` argument (or tell the agent which folder to use). |
+| `project_pinned` | The server was started with `--project DIR` and is pinned to one folder. Remove `--project` from your MCP client config to work with multiple projects. |
+| Server does not start | Check that the client can find the installed CLI; use its executable's full path if needed. If `--project` is used, verify that the folder exists. |
+| `not_git_repository` or `project_not_linked` | Point to a linked lesson Git project (containing `.softpractice/project.json`), not an unrelated folder. Download or restore the project with the CLI if needed. |
 | `login_required` | Run `softpractice login` in a terminal on the same computer and retry the tool. |
 | `checks_not_published` | Compare `.softpractice/checks.json` with the lesson's published checks. Apply an offered update, or inspect the commands and run `softpractice check` in a terminal. |
 | `confirmation_unavailable` | The client cannot ask for confirmation through MCP elicitation. Run `softpractice submit` or `softpractice update` yourself in a terminal. |
@@ -148,5 +174,6 @@ separate shell tools.
 | Tool timed out | Reduce `wait_seconds` or increase the client's tool timeout. Check `status` or `result` before retrying `submit`. |
 
 Tool errors carry `isError` and a JSON error with `code`, `message`, and,
-when applicable, `action`. API errors can also include `http_status`,
-`api_code`, and `support_id`. Keep the support ID when reporting a problem.
+when applicable, `action` and `projects` (for `project_ambiguous`). API errors
+can also include `http_status`, `api_code`, and `support_id`. Keep the support
+ID when reporting a problem.
