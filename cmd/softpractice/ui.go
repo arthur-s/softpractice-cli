@@ -111,11 +111,19 @@ func defaultSettings(store configStore) runtimeSettings {
 	}
 }
 
+// systemLocaleNameFunc is a hook for deterministic cross-platform locale tests.
+var systemLocaleNameFunc = systemLocaleName
+
 // languageChosen reports whether the learner chose a language anywhere the
 // CLI looks for one: the saved setting, SOFTPRACTICE_LANGUAGE, or a Russian
 // or English system locale. The --lang flag is checked by the caller.
 func languageChosen(store configStore) bool {
-	if config, err := store.Load(); err == nil && config.Language != "" {
+	config, _ := store.Load()
+	return languageChosenWithConfig(config)
+}
+
+func languageChosenWithConfig(config cliConfig) bool {
+	if config.Language != "" {
 		return true
 	}
 	if strings.TrimSpace(os.Getenv("SOFTPRACTICE_LANGUAGE")) != "" {
@@ -126,7 +134,7 @@ func languageChosen(store configStore) bool {
 			return true
 		}
 	}
-	return languageFromLocale(systemLocaleName()) != ""
+	return languageFromLocale(systemLocaleNameFunc()) != ""
 }
 
 func detectSystemLanguage() language {
@@ -135,7 +143,7 @@ func detectSystemLanguage() language {
 			return detected
 		}
 	}
-	if detected := languageFromLocale(systemLocaleName()); detected != "" {
+	if detected := languageFromLocale(systemLocaleNameFunc()); detected != "" {
 		return detected
 	}
 	return languageEnglish
@@ -194,7 +202,7 @@ func printHelp(ctx context.Context, output io.Writer) {
   submissions           Показать отправки урока
   update                Применить переход к следующему уроку
   open                  Открыть задание, материал или результат в браузере
-  mcp                   MCP-сервер для Claude Code, Codex и Claude Desktop
+  mcp                   Опциональный stdio MCP-сервер (запускается клиентом)
 
 Настройки:
   set api-url URL       Сохранить адрес API
@@ -237,7 +245,7 @@ Solution:
   submissions           Show the lesson's submissions
   update                Apply the next lesson transition
   open                  Open the task, material, or result in a browser
-  mcp                   MCP server for Claude Code, Codex, and Claude Desktop
+  mcp                   Optional stdio MCP server (started by MCP clients)
 
 Settings:
   set api-url URL       Save the API address
@@ -290,7 +298,7 @@ func printCommandHelp(ctx context.Context, output io.Writer, command string) err
 	case "update":
 		russian, english = "Использование: softpractice update\n\nПосле принятия решения применяет в этом же проекте переход к следующему уроку: добавляет, заменяет или удаляет только явно объявленные файлы.\n\nПереход применяется к принятому решению прошлого урока. Если текущий коммит — другой, команда ничего не меняет и показывает оба коммита и способ продолжить.", "Usage: softpractice update\n\nAfter acceptance, applies the next-lesson transition in the same project, adding, replacing, or removing only explicitly declared files.\n\nThe transition applies to the accepted solution of the previous lesson. When the current commit is a different one, the command changes nothing and shows both commits and how to continue."
 	case "mcp":
-		russian, english = "Использование: softpractice mcp [--project DIR]\n       softpractice mcp connect\n       softpractice mcp status [--json]\n       softpractice mcp setup <codex-desktop|claude-desktop> [--print]\n       softpractice mcp remove <codex-desktop|claude-desktop>\n\nНастрой клиент один раз из любой папки: softpractice mcp setup claude-desktop или softpractice mcp setup codex-desktop. Проект для настройки не нужен. --print только печатает запись. Остальные настройки сохраняются, прежний файл остаётся в .bak. Codex использует ~/.codex/config.toml (или $CODEX_HOME/config.toml), общий с CLI и IDE, и tool_timeout_sec = 180. Claude Desktop использует claude_desktop_config.json.\n\nСначала войди: softpractice login. Затем запусти softpractice mcp в папке привязанного Git-проекта урока или укажи --project DIR. Оставь терминал открытым. Сервер слушает только 127.0.0.1:39473 и требует ключ текущего запуска. Клиент запускает mcp connect, который передаёт MCP-сообщения серверу. Сервер и клиент работают на одном компьютере под одним пользователем с одинаковой папкой настроек CLI.\n\nЗапусти сервер перед перезапуском клиента. Для смены проекта останови сервер через Ctrl+C, запусти в новой папке и переподключи MCP-клиент; повторять setup не нужно. Одновременно работает один сервер урока.\n\nsoftpractice mcp всегда запускает локальный сервер, независимо от stdin, в том числе при фоновом запуске. Проект выбирается только при запуске сервера; setup не принимает --project.\n\nПроверка сервера: softpractice mcp status [--json] из любой папки. Показывает работающий проект, PID, адрес и версию CLI; не требует входа в аккаунт. Остановка сервера: Ctrl+C в его терминале. Удаление подключения: softpractice mcp remove claude-desktop или softpractice mcp remove codex-desktop. Команда работает из любой папки, удаляет только запись SoftPractice и сохраняет прежний файл в .bak. Перезапусти клиент. Сервер урока продолжает работать до остановки. Вернуть подключение можно через setup.\n\nИнструменты: status, task, material, hints, check, submit, result, submissions, update. submit и update просят подтверждения человека. Рекомендации рецензента и текст его вопросов сервер не отдаёт. Язык сообщений: --lang, SOFTPRACTICE_LANGUAGE или set lang; по умолчанию русский.", "Usage: softpractice mcp [--project DIR]\n       softpractice mcp connect\n       softpractice mcp status [--json]\n       softpractice mcp setup <codex-desktop|claude-desktop> [--print]\n       softpractice mcp remove <codex-desktop|claude-desktop>\n\nConfigure the client once from any folder: softpractice mcp setup claude-desktop or softpractice mcp setup codex-desktop. No project is needed for setup. --print only prints the entry. Other settings are preserved; the previous file is saved as .bak. Codex uses ~/.codex/config.toml (or $CODEX_HOME/config.toml), shared with CLI and IDE, and tool_timeout_sec = 180. Claude Desktop uses claude_desktop_config.json.\n\nSign in first: softpractice login. Then run softpractice mcp in a linked lesson Git project or pass --project DIR. Keep the terminal open. The server listens only on 127.0.0.1:39473 and requires the current run's secret. The client starts mcp connect, which forwards MCP messages to the server. Both processes run on the same computer under the same user with the same CLI configuration folder.\n\nStart the server before restarting the client. To switch projects, stop it with Ctrl+C, start it in the new folder, and reconnect the MCP client; setup does not need to be repeated. Only one lesson server can run at a time.\n\nsoftpractice mcp always starts the local server, regardless of stdin, including background launches. Only server startup selects the project; setup does not accept --project.\n\nCheck the server from any folder with softpractice mcp status [--json]. Shows the active project, PID, address, and CLI version; no sign-in is needed. Stop the server with Ctrl+C in its terminal. Remove the connection with softpractice mcp remove claude-desktop or softpractice mcp remove codex-desktop. It works from any folder, removes only the SoftPractice entry, and saves the previous file as .bak. Restart the client. The lesson server keeps running until stopped. Restore the connection with setup.\n\nTools: status, task, material, hints, check, submit, result, submissions, update. submit and update ask a person to confirm. The server never returns the reviewer's directions or the text of the reviewer's questions. Message language: --lang, SOFTPRACTICE_LANGUAGE, or set lang; Russian by default."
+		russian, english = "Использование: softpractice mcp [--project DIR]\n              softpractice mcp setup <codex-desktop|claude-desktop> [--print]\n              softpractice mcp remove <codex-desktop|claude-desktop>\n\nЗапускает локальный MCP-сервер по stdio. Обычно эту команду запускает сам MCP-клиент автоматически (в том числе после перезагрузки компьютера); держать терминал открытым и поднимать сервер вручную не нужно.\n\nНастрой Desktop-клиент один раз из любой папки: softpractice mcp setup claude-desktop или softpractice mcp setup codex-desktop. Проект для настройки не нужен. --print печатает запись без изменения файлов (поддерживается только в setup). Обе команды (setup и remove) сохраняют остальные настройки и оставляют прежний файл в .bak. Codex использует ~/.codex/config.toml (или $CODEX_HOME/config.toml), общий с CLI и IDE, и tool_timeout_sec = 180. Claude Desktop использует claude_desktop_config.json.\n\nВыбор проекта: с флагом --project DIR сервер жёстко привязан к одной папке. Без него каждый инструмент урока принимает необязательный параметр project (путь к папке проекта урока или его project_id). Если параметр не передан, сервер ищет проект в текущей папке, затем среди её непосредственных подпапок (по .softpractice/project.json), а затем в списке проектов, сохранённых CLI (при starter, project restore, status, submit, update). Инструмент projects показывает доступные проекты.\n\nУдаление подключения: softpractice mcp remove claude-desktop или softpractice mcp remove codex-desktop (удаляет только запись SoftPractice и сохраняет .bak). Для совместимости со старыми конфигами также работает алиас softpractice mcp connect.\n\nИнструменты: projects, status, task, material, hints, check, submit, result, submissions, update. submit и update просят подтверждения человека. Рекомендации рецензента и текст его вопросов сервер не отдаёт. Язык сообщений: --lang, SOFTPRACTICE_LANGUAGE или set lang (подхватывается без перезапуска клиента); если язык и локаль ru/en не заданы, по умолчанию русский.", "Usage: softpractice mcp [--project DIR]\n       softpractice mcp setup <codex-desktop|claude-desktop> [--print]\n       softpractice mcp remove <codex-desktop|claude-desktop>\n\nRuns the local MCP server over stdio. Your MCP client normally starts this command automatically (including after a reboot); you do not need to start a server manually or keep a terminal open.\n\nConfigure a Desktop client once from any folder: softpractice mcp setup claude-desktop or softpractice mcp setup codex-desktop. No project is needed for setup. --print prints the entry without writing files (supported by setup only). Both setup and remove preserve other settings and save the previous file as .bak. Codex uses ~/.codex/config.toml (or $CODEX_HOME/config.toml), shared with CLI and IDE, and tool_timeout_sec = 180. Claude Desktop uses claude_desktop_config.json.\n\nProject selection: with --project DIR, the server is pinned to one folder. Without it, each lesson tool accepts an optional project argument (the lesson folder path or project_id). When omitted, the server checks the current directory, then its immediate subfolders (by .softpractice/project.json), then projects saved by the CLI (via starter, project restore, status, submit, or update). The projects tool lists available projects.\n\nRemove the connection with softpractice mcp remove claude-desktop or softpractice mcp remove codex-desktop (removes only the SoftPractice entry and saves .bak). For compatibility with older configs, softpractice mcp connect works as an alias for softpractice mcp.\n\nTools: projects, status, task, material, hints, check, submit, result, submissions, update. submit and update ask a person to confirm. The server never returns the reviewer's directions or the text of the reviewer's questions. Message language: --lang, SOFTPRACTICE_LANGUAGE, or set lang (reloaded without restarting the client); defaults to Russian when no language or ru/en locale is set."
 	case "open":
 		russian, english = "Использование: softpractice open [task|material|result] [--web URL] [--no-browser]\n\nОткрывает в браузере задание, материал или последний результат. Без аргумента — результат, а до первой отправки — задание.", "Usage: softpractice open [task|material|result] [--web URL] [--no-browser]\n\nOpens the task, the material, or the latest result in a browser. Without an argument: the result, or the task before the first submission."
 	case "set":

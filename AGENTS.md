@@ -2,8 +2,8 @@
 
 ## Overview And Public Boundary
 
-`softpractice` is the standalone open-source Go CLI and local MCP bridge for
-learners working on SoftPractice practicum projects.
+`softpractice` is the standalone open-source Go CLI and local stdio MCP server
+for learners working on SoftPractice practicum projects.
 
 This is a public repository. It talks only to documented public HTTP endpoints
 and local Git/filesystem state:
@@ -20,8 +20,9 @@ and local Git/filesystem state:
 - `cmd/softpractice/` — CLI commands, `--json` machine envelopes (`kind`,
   `softpractice.error` with codes `usage`/`declined`, exit codes `0`–`4`), Git
   clean-tree/commit checks, `update` planner/applier, check snapshot runner, and
-  the local MCP HTTP server (`127.0.0.1:39473` with a random per-run key) +
-  stdio `mcp connect` + `mcp setup` (`claude-desktop`, `codex-desktop`).
+  the stdio MCP server (`softpractice mcp [--project DIR]`, compatibility alias
+  `mcp connect`, local project discovery/registry, and `mcp setup`/`remove` for
+  `claude-desktop` and `codex-desktop`).
 - `internal/learnercli/` — public HTTP client, local credentials/config store,
   and starter `AGENTS.md`/`CLAUDE.md` guidance verification/restore.
 - `internal/localchecks/` — public check execution against the working tree
@@ -44,9 +45,9 @@ and local Git/filesystem state:
   file replacement).
 - **Contract & doc parity:** keep `--json` output, exit codes (`0`–`4`), and MCP
   setup/connection behavior aligned across `README.md`, `README_RU.md`,
+  `packaging/npm/README.md` (via `packaging/npm` `npm run sync:readme`),
   `docs/mcp.md`, `docs/mcp_ru.md`, and `docs/agent-guidance.md`.
-- **Sensitive data:** never log bearer/refresh tokens, device codes, or MCP
-  per-run authentication keys.
+- **Sensitive data:** never log bearer/refresh tokens or device codes.
 
 ## Context Hygiene And Verification
 

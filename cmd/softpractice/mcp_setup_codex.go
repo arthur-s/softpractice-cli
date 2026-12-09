@@ -31,7 +31,7 @@ func codexConfigPath() (string, error) {
 func codexServerEntry(executable string) map[string]any {
 	return map[string]any{
 		"command":          executable,
-		"args":             []string{"mcp", "connect"},
+		"args":             []string{"mcp"},
 		"tool_timeout_sec": int64(180),
 		"enabled":          true,
 	}
@@ -66,8 +66,8 @@ func setupCodexDesktop(ctx context.Context, executable string, printOnly bool, o
 	}
 	if changed {
 		fmt.Fprintln(output, text(ctx,
-			"\nПерезапусти Codex Desktop и открой папку проекта урока. Проверь сервер softpractice в настройках MCP и попроси агента показать статус урока и задание.",
-			"\nRestart Codex Desktop and open the lesson project folder. Check the softpractice server in the MCP settings and ask the agent to show the lesson status and task."))
+			"\nПерезапусти Codex Desktop и открой папку проекта урока (или общую папку, куда скачиваешь проекты). Проверь сервер softpractice в настройках MCP и попроси агента показать статус урока и задание.",
+			"\nRestart Codex Desktop and open your lesson project folder (or the parent folder where you download lesson projects). Check the softpractice server in the MCP settings and ask the agent to show the lesson status and task."))
 	}
 	printMCPSetupNextStep(ctx, output)
 	return nil

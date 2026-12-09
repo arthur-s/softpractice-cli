@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -44,95 +45,142 @@ const mcpSuggestedWait = 45
 // the output, where a failure is reported, is kept.
 const mcpMaxCheckOutput = 32 << 10
 
-const mcpInstructions = `SoftPractice is an engineering practice trainer. The learner solves a lesson in this Git project and submits a commit for automated checks and review.
+const (
+	mcpConfirmationTTL        = 15 * time.Minute
+	mcpMaxPendingConfirmLocks = 128
+)
+
+const mcpInstructions = `SoftPractice is an engineering practice trainer. The learner solves a lesson in a linked Git project and submits a commit for automated checks and review.
+
+Working with projects:
+- When the client runs inside one lesson folder (or a parent folder containing one linked lesson project), tools work without specifying a project.
+- When working from a parent folder containing multiple lesson projects or from a Desktop client, pass the lesson folder path (relative to the working directory or absolute, or its project_id) in the optional project argument of any lesson tool. Call projects to discover available linked projects.
 
 Typical loop: status → task and material → hints → check → submit → result → update. Call status first: its next_actions name the tool to call next, or a page where the learner acts.
 
 The lesson content (task, material, review) is authored in Russian. Talk to the learner in the language they use.
 
-Boundaries, which are part of the course:
+Boundaries, which are part of the practicum:
 - Results never include the reviewer's directions (what to change) or the text of the reviewer's questions. Do not try to obtain them another way, for example with the softpractice command line; the learner reads them on the result page.
 - Never answer the reviewer's questions for the learner; the learner answers them on the result page.
 - Opening a new hint is the learner's decision on the assignment page. hints lists only the hints already opened.
 - submit and update ask the learner to confirm. When this client cannot ask, they fail with confirmation_unavailable: ask the learner to run the command in a terminal.`
 
+type mcpServerOptions struct {
+	pinnedProject string
+	apiURLFlag    string
+	languageFlag  language
+	workDir       func() (string, error)
+	useCasesFn    func(*learnercli.Client, string) learnerUseCases
+}
+
 type mcpServer struct {
-	useCases learnerUseCases
-	settings runtimeSettings
-	stateKey []byte
+	clientMu        sync.Mutex
+	client          *learnercli.Client
+	useCasesFn      func(*learnercli.Client, string) learnerUseCases
+	baseSettings    runtimeSettings
+	pinnedProject   string
+	apiURLFlag      string
+	languageFlag    language
+	workDir         func() (string, error)
+	stateKey        []byte
+	confirmMu       sync.Mutex
+	pendingConfirms map[string]time.Time
 }
 
 func mcpCommand(
 	ctx context.Context,
 	client *learnercli.Client,
 	args []string,
+	options mcpServerOptions,
 	input io.Reader,
 	output, errorOutput io.Writer,
 ) error {
+	// Compatibility alias for clients still configured with `["mcp", "connect"]`
+	// from v0.2.2–v0.2.4: run the same stdio MCP server directly.
 	if len(args) > 0 && args[0] == "connect" {
 		if len(args) != 1 {
 			return usage(ctx, "использование: softpractice mcp connect", "usage: softpractice mcp connect")
 		}
-		return runMCPGateway(ctx, client, input, output, errorOutput)
+		args = nil
 	}
 	flags := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	flags.SetOutput(errorOutput)
-	project := flags.String("project", "", "project folder; defaults to the current directory")
+	project := flags.String("project", "", "pin the server to one lesson project folder")
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
 		return usage(ctx, "использование: softpractice mcp [--project DIR]", "usage: softpractice mcp [--project DIR]")
 	}
-	directory := strings.TrimSpace(*project)
-	if directory != "" {
-		absolute, err := filepath.Abs(directory)
+	projectProvided := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "project" {
+			projectProvided = true
+		}
+	})
+	if projectProvided {
+		directory := strings.TrimSpace(*project)
+		if directory == "" {
+			return usage(ctx, "флаг --project не может быть пустым", "--project must not be empty")
+		}
+		absolute, err := filepath.Abs(expandHomePath(directory))
 		if err != nil {
 			return err
 		}
 		if info, err := os.Stat(absolute); err != nil || !info.IsDir() {
 			return usage(ctx, "папка проекта не найдена: "+absolute, "project folder not found: "+absolute)
 		}
-		directory = absolute
+		options.pinnedProject = absolute
 	}
-	root, err := mcpProjectRoot(ctx, directory)
+
+	server, err := newMCPServer(ctx, client, options, errorOutput)
 	if err != nil {
 		return err
 	}
-
-	server, err := newMCPServer(ctx, newLearnerUseCases(client, root), errorOutput)
-	if err != nil {
-		return err
+	if isInteractiveTerminal(input) {
+		fmt.Fprintf(errorOutput, text(ctx,
+			"SoftPractice MCP-сервер %s запущен в режиме stdio и ждёт MCP-клиента на stdin.\n"+
+				"Обычно эту команду запускает клиент автоматически — держать терминал открытым не нужно.\n"+
+				"Настройка Desktop-клиента: softpractice mcp setup claude-desktop или softpractice mcp setup codex-desktop.\n"+
+				"Остановить: Ctrl+C.\n",
+			"SoftPractice MCP server %s is running over stdio and waiting for an MCP client on stdin.\n"+
+				"Your MCP client normally starts this command automatically; you do not need to keep a terminal open.\n"+
+				"Desktop setup: softpractice mcp setup claude-desktop or softpractice mcp setup codex-desktop.\n"+
+				"Stop: Ctrl+C.\n"), cliVersion)
 	}
-	return serveLocalMCP(ctx, server, root, errorOutput)
+	// Standard output belongs exclusively to JSON-RPC frames.
+	err = server.Run(ctx, &mcp.IOTransport{Reader: io.NopCloser(input), Writer: nopWriteCloser{output}})
+	if errors.Is(err, io.EOF) || errors.Is(err, mcp.ErrConnectionClosed) || errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
 }
 
-func mcpProjectRoot(ctx context.Context, directory string) (string, error) {
-	if directory != "" {
-		absolute, err := filepath.Abs(directory)
-		if err != nil {
-			return "", err
-		}
-		directory = absolute
-	}
-	repository, err := inspectGitRepository(ctx, directory, false)
-	if err == nil {
-		_, err = learnercli.LoadProjectLink(repository.Root)
-	}
-	if err != nil {
-		return "", fmt.Errorf(text(ctx,
-			"запусти сервер в папке проекта урока или укажи --project: %w",
-			"start the server in the lesson project folder or pass --project: %w"), err)
-	}
-	return repository.Root, nil
-}
+type nopWriteCloser struct{ io.Writer }
 
-func newMCPServer(ctx context.Context, useCases learnerUseCases, logOutput io.Writer) (*mcp.Server, error) {
+func (nopWriteCloser) Close() error { return nil }
+
+func newMCPServer(ctx context.Context, client *learnercli.Client, options mcpServerOptions, logOutput io.Writer) (*mcp.Server, error) {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, err
 	}
-	s := &mcpServer{useCases: useCases, settings: settingsFromContext(ctx), stateKey: key}
+	useCasesFn := options.useCasesFn
+	if useCasesFn == nil {
+		useCasesFn = newLearnerUseCases
+	}
+	s := &mcpServer{
+		client:          client,
+		useCasesFn:      useCasesFn,
+		baseSettings:    settingsFromContext(ctx),
+		pinnedProject:   strings.TrimSpace(options.pinnedProject),
+		apiURLFlag:      strings.TrimSpace(options.apiURLFlag),
+		languageFlag:    options.languageFlag,
+		workDir:         options.workDir,
+		stateKey:        key,
+		pendingConfirms: map[string]time.Time{},
+	}
 	server := mcp.NewServer(
 		&mcp.Implementation{Name: "softpractice", Title: "SoftPractice", Version: cliVersion},
 		&mcp.ServerOptions{
@@ -167,11 +215,21 @@ func boolPointer(value bool) *bool { return &value }
 
 func (s *mcpServer) register(server *mcp.Server) {
 	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPointer(true)}
+	localReadOnly := &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPointer(false)}
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:  "projects",
+		Title: "Lesson projects",
+		Description: "List linked SoftPractice lesson projects. Without directory, scans the current directory, its immediate subfolders, " +
+			"and the CLI's saved project list. With directory, scans only that folder and its immediate subfolders. When started with " +
+			"--project DIR, returns only the pinned project. Use this to find paths to pass in the project argument of other tools.",
+		Annotations: localReadOnly,
+	}, s.projects)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:  "status",
 		Title: "Lesson status",
 		Description: "Show the linked lesson project: account, lesson and its version, local Git HEAD and whether the tree is clean, " +
-			"the latest submission, and next_actions. Call it first and after every step. Each next action has a code and either " +
+			"project_path, the latest submission, and next_actions. Call it first and after every step. Each next action has a code and either " +
 			"a tool to call (with arguments), a command, or a url for a page where the learner acts.",
 		Annotations: readOnly,
 	}, s.status)
@@ -186,7 +244,7 @@ func (s *mcpServer) register(server *mcp.Server) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:  "material",
 		Title: "Lesson material",
-		Description: "Return the theory material of the folder's lesson, or of lesson_id (for example an earlier lesson of the practicum). " +
+		Description: "Return the theory material of the lesson project, or of lesson_id (for example an earlier lesson of the practicum). " +
 			"material is null when the lesson has none.",
 		Annotations: readOnly,
 	}, s.material)
@@ -242,44 +300,145 @@ func (s *mcpServer) register(server *mcp.Server) {
 
 	server.AddResource(&mcp.Resource{
 		URI: "softpractice://lesson/task", Name: "task", Title: "Lesson task", MIMEType: "text/markdown",
-		Description: "The assignment of the lesson this folder holds, as Markdown.",
+		Description: "The assignment of the resolved lesson project, as Markdown (requires one unambiguous project or --project).",
 	}, s.taskResource)
 	server.AddResource(&mcp.Resource{
 		URI: "softpractice://lesson/material", Name: "material", Title: "Lesson material", MIMEType: "text/markdown",
-		Description: "The theory material of the lesson this folder holds, as Markdown.",
+		Description: "The theory material of the resolved lesson project, as Markdown (requires one unambiguous project or --project).",
 	}, s.materialResource)
 }
 
-// Gateway requests capture their selected project in context. Ordinary local
-// server requests continue to use the server's fixed project.
-func (s *mcpServer) operations(ctx context.Context) learnerUseCases {
-	if operations, ok := ctx.Value(mcpGatewayOperationsKey{}).(learnerUseCases); ok {
-		return operations
+// resolveRuntime refreshes CLI settings from config.json in a single file read
+// when running as a long-lived stdio server so `softpractice set lang|api-url|web-url`
+// takes effect without restarting the MCP client. Explicit CLI flags still win.
+func (s *mcpServer) resolveRuntime(ctx context.Context) (context.Context, *learnercli.Client) {
+	settings := s.baseSettings
+	if strings.TrimSpace(settings.Config.Path) != "" {
+		if config, err := settings.Config.Load(); err == nil {
+			refreshed := defaultSettings(settings.Config)
+			if config.APIURL != "" {
+				refreshed.APIURL = config.APIURL
+			}
+			if config.WebURL != "" {
+				refreshed.WebURL = config.WebURL
+			}
+			if config.Language != "" {
+				refreshed.Language = language(config.Language)
+			}
+			if value := strings.TrimSpace(os.Getenv("SOFTPRACTICE_API_URL")); value != "" {
+				refreshed.APIURL = value
+			}
+			if value := strings.TrimSpace(os.Getenv("SOFTPRACTICE_WEB_URL")); value != "" {
+				refreshed.WebURL = value
+			}
+			langValid := true
+			if value := strings.TrimSpace(os.Getenv("SOFTPRACTICE_LANGUAGE")); value != "" {
+				if parsed, parseErr := parseLanguage(value); parseErr == nil {
+					refreshed.Language = parsed
+				} else {
+					langValid = false
+				}
+			}
+			if s.apiURLFlag != "" {
+				refreshed.APIURL = s.apiURLFlag
+			}
+			if s.languageFlag != "" {
+				refreshed.Language = s.languageFlag
+				langValid = true
+			} else if langValid && !languageChosenWithConfig(config) {
+				refreshed.Language = languageRussian
+			}
+			if langValid && validateRuntimeLanguage(refreshed.Language) == nil {
+				if validateWebURL(refreshed.WebURL) != nil {
+					refreshed.WebURL = settings.WebURL
+				}
+				settings = refreshed
+			}
+		}
 	}
-	return s.useCases
+	return withSettings(ctx, settings), s.clientForURL(settings.APIURL)
 }
 
-// context gives a handler the CLI settings: language and web URL.
-func (s *mcpServer) context(ctx context.Context) context.Context {
-	return withSettings(ctx, s.settings)
-}
-
-type mcpNoInput struct{}
-
-func (s *mcpServer) status(ctx context.Context, _ *mcp.CallToolRequest, _ mcpNoInput) (*mcp.CallToolResult, machineStatus, error) {
-	ctx = s.context(ctx)
-	snapshot, err := s.operations(ctx).Status(ctx)
+func (s *mcpServer) clientForURL(apiURL string) *learnercli.Client {
+	s.clientMu.Lock()
+	defer s.clientMu.Unlock()
+	normalized := strings.TrimRight(strings.TrimSpace(apiURL), "/")
+	if s.client == nil || normalized == "" || s.client.BaseURL == normalized {
+		return s.client
+	}
+	updated, err := learnercli.NewClient(normalized, s.client.Store)
 	if err != nil {
-		return nil, machineStatus{}, mcpToolFailure(ctx, err)
+		return s.client
+	}
+	s.client = updated
+	return s.client
+}
+
+func (s *mcpServer) operationsFor(ctx context.Context, requestedProject string) (context.Context, learnerUseCases, string, error) {
+	ctx, client := s.resolveRuntime(ctx)
+	root, err := s.resolveProject(ctx, requestedProject)
+	if err != nil {
+		return ctx, learnerUseCases{}, "", err
+	}
+	return ctx, s.useCasesFn(client, root), root, nil
+}
+
+type mcpProjectInput struct {
+	Project string `json:"project,omitempty" jsonschema:"path to the linked lesson Git project folder (relative to working directory or absolute), or its project_id; optional when unambiguous"`
+}
+
+type mcpProjectsInput struct {
+	Directory string `json:"directory,omitempty" jsonschema:"optional directory to scan for linked SoftPractice lesson projects (checks the directory and its immediate subfolders)"`
+}
+
+type mcpProjectsOutput struct {
+	Kind          string              `json:"kind"`
+	PinnedProject string              `json:"pinned_project,omitempty"`
+	Projects      []mcpProjectSummary `json:"projects"`
+}
+
+func (s *mcpServer) projects(ctx context.Context, _ *mcp.CallToolRequest, input mcpProjectsInput) (*mcp.CallToolResult, mcpProjectsOutput, error) {
+	ctx, _ = s.resolveRuntime(ctx)
+	items, err := s.discoverProjects(ctx, input.Directory)
+	if err != nil {
+		return nil, mcpProjectsOutput{}, mcpToolFailure(ctx, err)
+	}
+	if items == nil {
+		items = []mcpProjectSummary{}
+	}
+	return nil, mcpProjectsOutput{
+		Kind:          "softpractice.projects",
+		PinnedProject: s.pinnedProject,
+		Projects:      items,
+	}, nil
+}
+
+type mcpStatus struct {
+	machineStatus
+	// ProjectPath is the resolved local Git repository root this status describes.
+	ProjectPath string `json:"project_path"`
+}
+
+func (s *mcpServer) status(ctx context.Context, _ *mcp.CallToolRequest, input mcpProjectInput) (*mcp.CallToolResult, mcpStatus, error) {
+	ctx, operations, _, err := s.operationsFor(ctx, input.Project)
+	if err != nil {
+		return nil, mcpStatus{}, mcpToolFailure(ctx, err)
+	}
+	snapshot, err := operations.Status(ctx)
+	if err != nil {
+		return nil, mcpStatus{}, mcpToolFailure(ctx, err)
 	}
 	payload := buildMachineStatus(ctx, snapshot)
-	payload.NextActions = mcpNextActions(payload.NextActions)
-	return nil, payload, nil
+	payload.NextActions = mcpNextActions(payload.NextActions, strings.TrimSpace(input.Project))
+	return nil, mcpStatus{
+		machineStatus: payload,
+		ProjectPath:   snapshot.Repository.Root,
+	}, nil
 }
 
 // mcpNextActions points each next step at the tool that performs it. A step
 // the learner takes on the site keeps its URL.
-func mcpNextActions(actions []nextAction) []nextAction {
+func mcpNextActions(actions []nextAction, projectArg string) []nextAction {
 	converted := make([]nextAction, 0, len(actions))
 	for _, action := range actions {
 		switch action.Code {
@@ -292,6 +451,12 @@ func mcpNextActions(actions []nextAction) []nextAction {
 		case "read_result":
 			action.Tool = "result"
 		}
+		if action.Tool != "" && projectArg != "" {
+			if action.Arguments == nil {
+				action.Arguments = map[string]any{}
+			}
+			action.Arguments["project"] = projectArg
+		}
 		if strings.HasPrefix(action.Command, "softpractice ") {
 			action.Command = ""
 		}
@@ -300,9 +465,12 @@ func mcpNextActions(actions []nextAction) []nextAction {
 	return converted
 }
 
-func (s *mcpServer) task(ctx context.Context, _ *mcp.CallToolRequest, _ mcpNoInput) (*mcp.CallToolResult, machineTask, error) {
-	ctx = s.context(ctx)
-	lesson, assignment, err := s.operations(ctx).Task(ctx)
+func (s *mcpServer) task(ctx context.Context, _ *mcp.CallToolRequest, input mcpProjectInput) (*mcp.CallToolResult, machineTask, error) {
+	ctx, operations, _, err := s.operationsFor(ctx, input.Project)
+	if err != nil {
+		return nil, machineTask{}, mcpToolFailure(ctx, err)
+	}
+	lesson, assignment, err := operations.Task(ctx)
 	if err != nil {
 		return nil, machineTask{}, mcpToolFailure(ctx, err)
 	}
@@ -326,12 +494,30 @@ func (s *mcpServer) task(ctx context.Context, _ *mcp.CallToolRequest, _ mcpNoInp
 }
 
 type mcpMaterialInput struct {
-	LessonID string `json:"lesson_id,omitempty" jsonschema:"lesson ID, such as an earlier lesson of the practicum; defaults to the lesson of this folder"`
+	mcpProjectInput
+	LessonID string `json:"lesson_id,omitempty" jsonschema:"lesson ID, such as an earlier lesson of the practicum; defaults to the lesson of the selected project"`
 }
 
 func (s *mcpServer) material(ctx context.Context, _ *mcp.CallToolRequest, input mcpMaterialInput) (*mcp.CallToolResult, machineMaterial, error) {
-	ctx = s.context(ctx)
-	snapshot, err := s.operations(ctx).Material(ctx, strings.TrimSpace(input.LessonID))
+	lessonID := strings.TrimSpace(input.LessonID)
+	var operations learnerUseCases
+	if lessonID != "" {
+		var client *learnercli.Client
+		ctx, client = s.resolveRuntime(ctx)
+		if strings.TrimSpace(input.Project) != "" {
+			if _, err := s.resolveProject(ctx, input.Project); err != nil {
+				return nil, machineMaterial{}, mcpToolFailure(ctx, err)
+			}
+		}
+		operations = s.useCasesFn(client, "")
+	} else {
+		var err error
+		ctx, operations, _, err = s.operationsFor(ctx, input.Project)
+		if err != nil {
+			return nil, machineMaterial{}, mcpToolFailure(ctx, err)
+		}
+	}
+	snapshot, err := operations.Material(ctx, lessonID)
 	if err != nil {
 		return nil, machineMaterial{}, mcpToolFailure(ctx, err)
 	}
@@ -341,9 +527,12 @@ func (s *mcpServer) material(ctx context.Context, _ *mcp.CallToolRequest, input 
 	}, nil
 }
 
-func (s *mcpServer) hints(ctx context.Context, _ *mcp.CallToolRequest, _ mcpNoInput) (*mcp.CallToolResult, machineHints, error) {
-	ctx = s.context(ctx)
-	snapshot, err := s.operations(ctx).Hints(ctx)
+func (s *mcpServer) hints(ctx context.Context, _ *mcp.CallToolRequest, input mcpProjectInput) (*mcp.CallToolResult, machineHints, error) {
+	ctx, operations, _, err := s.operationsFor(ctx, input.Project)
+	if err != nil {
+		return nil, machineHints{}, mcpToolFailure(ctx, err)
+	}
+	snapshot, err := operations.Hints(ctx)
 	if err != nil {
 		return nil, machineHints{}, mcpToolFailure(ctx, err)
 	}
@@ -364,10 +553,13 @@ type mcpCheckOutput struct {
 	Truncated bool `json:"truncated"`
 }
 
-func (s *mcpServer) check(ctx context.Context, _ *mcp.CallToolRequest, _ mcpNoInput) (*mcp.CallToolResult, mcpCheckOutput, error) {
-	ctx = s.context(ctx)
+func (s *mcpServer) check(ctx context.Context, _ *mcp.CallToolRequest, input mcpProjectInput) (*mcp.CallToolResult, mcpCheckOutput, error) {
+	ctx, operations, _, err := s.operationsFor(ctx, input.Project)
+	if err != nil {
+		return nil, mcpCheckOutput{}, mcpToolFailure(ctx, err)
+	}
 	var combined lockedBuffer
-	err := s.operations(ctx).CheckPublished(ctx, &combined, &combined)
+	err = operations.CheckPublished(ctx, &combined, &combined)
 	payload := mcpCheckOutput{Kind: "softpractice.check", Passed: err == nil}
 	var failed checkFailedError
 	if err != nil {
@@ -428,6 +620,7 @@ func (b *lockedBuffer) String() string {
 }
 
 type mcpWaitInput struct {
+	mcpProjectInput
 	WaitSeconds int `json:"wait_seconds,omitempty" jsonschema:"seconds to wait for a pending evaluation, 0 to 600; 0 returns at once. Keep it below this client's tool call timeout"`
 }
 
@@ -452,6 +645,7 @@ func (s *mcpServer) evaluationWait(ctx context.Context, request *mcp.CallToolReq
 }
 
 type mcpResultInput struct {
+	mcpProjectInput
 	SubmissionID string `json:"submission_id,omitempty" jsonschema:"submission ID; defaults to the latest submission of this project"`
 	WaitSeconds  int    `json:"wait_seconds,omitempty" jsonschema:"seconds to wait while the evaluation is pending, 0 to 600; 0 returns at once. Keep it below this client's tool call timeout"`
 }
@@ -464,25 +658,40 @@ type mcpEvaluation struct {
 }
 
 func (s *mcpServer) result(ctx context.Context, request *mcp.CallToolRequest, input mcpResultInput) (*mcp.CallToolResult, mcpEvaluation, error) {
-	ctx = s.context(ctx)
+	ctx, client := s.resolveRuntime(ctx)
 	wait, err := s.evaluationWait(ctx, request, input.WaitSeconds)
 	if err != nil {
 		return nil, mcpEvaluation{}, mcpToolFailure(ctx, err)
 	}
 	submissionID := strings.TrimSpace(input.SubmissionID)
-	previousLesson := ""
 	if submissionID != "" && validateSubmissionID(submissionID) != nil {
 		return nil, mcpEvaluation{}, mcpToolFailure(ctx,
 			usage(ctx, "ID отправки должен быть каноническим UUID", "submission ID must be a canonical UUID"))
 	}
+	var operations learnerUseCases
+	if submissionID != "" {
+		if strings.TrimSpace(input.Project) != "" {
+			if _, err := s.resolveProject(ctx, input.Project); err != nil {
+				return nil, mcpEvaluation{}, mcpToolFailure(ctx, err)
+			}
+		}
+		operations = s.useCasesFn(client, "")
+	} else {
+		root, err := s.resolveProject(ctx, input.Project)
+		if err != nil {
+			return nil, mcpEvaluation{}, mcpToolFailure(ctx, err)
+		}
+		operations = s.useCasesFn(client, root)
+	}
+	previousLesson := ""
 	if submissionID == "" {
-		latest, err := s.operations(ctx).LatestSubmission(ctx)
+		latest, err := operations.LatestSubmission(ctx)
 		if err != nil {
 			return nil, mcpEvaluation{}, mcpToolFailure(ctx, err)
 		}
 		submissionID, previousLesson = latest.SubmissionID, latest.PredecessorAssignmentID
 	}
-	evaluation, err := s.operations(ctx).Evaluation(ctx, submissionID, wait, mcpReviewFeedback)
+	evaluation, err := operations.Evaluation(ctx, submissionID, wait, mcpReviewFeedback)
 	if err != nil {
 		return nil, mcpEvaluation{}, mcpToolFailure(ctx, err)
 	}
@@ -492,9 +701,12 @@ func (s *mcpServer) result(ctx context.Context, request *mcp.CallToolRequest, in
 	}, nil
 }
 
-func (s *mcpServer) submissions(ctx context.Context, _ *mcp.CallToolRequest, _ mcpNoInput) (*mcp.CallToolResult, machineSubmissions, error) {
-	ctx = s.context(ctx)
-	snapshot, err := s.operations(ctx).Submissions(ctx)
+func (s *mcpServer) submissions(ctx context.Context, _ *mcp.CallToolRequest, input mcpProjectInput) (*mcp.CallToolResult, machineSubmissions, error) {
+	ctx, operations, _, err := s.operationsFor(ctx, input.Project)
+	if err != nil {
+		return nil, machineSubmissions{}, mcpToolFailure(ctx, err)
+	}
+	snapshot, err := operations.Submissions(ctx)
 	if err != nil {
 		return nil, machineSubmissions{}, mcpToolFailure(ctx, err)
 	}
@@ -515,25 +727,60 @@ type mcpSubmission struct {
 	EvaluationError string `json:"evaluation_error,omitempty"`
 }
 
+func clientBaseURL(client *learnercli.Client) string {
+	if client == nil {
+		return ""
+	}
+	return client.BaseURL
+}
+
+func marshalMCPFingerprint(value any) (string, error) {
+	body, err := json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	return string(body), nil
+}
+
 func (s *mcpServer) submit(ctx context.Context, request *mcp.CallToolRequest, input mcpWaitInput) (*mcp.CallToolResult, mcpSubmission, error) {
-	ctx = s.context(ctx)
+	ctx, operations, _, err := s.operationsFor(ctx, input.Project)
+	if err != nil {
+		return nil, mcpSubmission{}, mcpToolFailure(ctx, err)
+	}
 	wait, err := s.evaluationWait(ctx, request, input.WaitSeconds)
 	if err != nil {
 		return nil, mcpSubmission{}, mcpToolFailure(ctx, err)
 	}
-	prepared, err := s.operations(ctx).PrepareSubmission(ctx)
+	prepared, err := operations.PrepareSubmission(ctx)
 	if err != nil {
 		return nil, mcpSubmission{}, mcpToolFailure(ctx, err)
 	}
 	defer prepared.Close()
 	link, workspace, repository := prepared.Link, prepared.Workspace, prepared.Repository
 	version := submittedLessonVersion(link, workspace)
-	fingerprint := strings.Join([]string{link.WorkspaceID, workspace.Assignment.ID, fmt.Sprint(version), repository.CommitSHA}, "\n")
+	fingerprint, err := marshalMCPFingerprint(struct {
+		APIURL       string `json:"api_url"`
+		Root         string `json:"root"`
+		WorkspaceID  string `json:"workspace_id"`
+		AssignmentID string `json:"assignment_id"`
+		Version      int    `json:"version"`
+		CommitSHA    string `json:"commit_sha"`
+	}{
+		APIURL:       clientBaseURL(operations.client),
+		Root:         repository.Root,
+		WorkspaceID:  link.WorkspaceID,
+		AssignmentID: workspace.Assignment.ID,
+		Version:      version,
+		CommitSHA:    repository.CommitSHA,
+	})
+	if err != nil {
+		return nil, mcpSubmission{}, mcpToolFailure(ctx, err)
+	}
 	var message strings.Builder
 	fmt.Fprintf(&message, text(ctx,
-		"Отправить решение на проверку?\n\nУрок: %s v%d — %s\nCommit: %s\nФайлов: %d, сжатый размер: %s\n",
-		"Submit this solution for evaluation?\n\nLesson: %s v%d — %s\nCommit: %s\nFiles: %d, compressed size: %s\n"),
-		workspace.Assignment.ID, version, workspace.Assignment.Title, repository.CommitSHA,
+		"Отправить решение на проверку?\n\nПапка: %s\nУрок: %s v%d — %s\nCommit: %s\nФайлов: %d, сжатый размер: %s\n",
+		"Submit this solution for evaluation?\n\nFolder: %s\nLesson: %s v%d — %s\nCommit: %s\nFiles: %d, compressed size: %s\n"),
+		repository.Root, workspace.Assignment.ID, version, workspace.Assignment.Title, repository.CommitSHA,
 		len(repository.Files), formatBytes(repository.CompressedBytes))
 	for _, path := range suspiciousPaths(repository.Files) {
 		fmt.Fprintf(&message, text(ctx, "Внимание: commit содержит потенциально чувствительный файл: %s\n",
@@ -544,7 +791,7 @@ func (s *mcpServer) submit(ctx context.Context, request *mcp.CallToolRequest, in
 	if err != nil || confirmation != nil {
 		return confirmation, mcpSubmission{}, err
 	}
-	receipt, err := s.operations(ctx).SendSubmission(ctx, prepared)
+	receipt, err := operations.SendSubmission(ctx, prepared)
 	if err != nil {
 		return nil, mcpSubmission{}, mcpToolFailure(ctx, err)
 	}
@@ -558,7 +805,7 @@ func (s *mcpServer) submit(ctx context.Context, request *mcp.CallToolRequest, in
 		LocalChecks: "not_run",
 	}
 	if wait.Wait {
-		evaluation, err := s.operations(ctx).Evaluation(ctx, receipt.SubmissionID, wait, mcpReviewFeedback)
+		evaluation, err := operations.Evaluation(ctx, receipt.SubmissionID, wait, mcpReviewFeedback)
 		if err != nil {
 			// The submission was sent: report it, and let result fetch the
 			// evaluation later.
@@ -583,27 +830,59 @@ type mcpUpdate struct {
 	Report string `json:"report"`
 }
 
-func (s *mcpServer) update(ctx context.Context, request *mcp.CallToolRequest, _ mcpNoInput) (*mcp.CallToolResult, mcpUpdate, error) {
-	ctx = s.context(ctx)
-	plan, err := s.operations(ctx).PrepareUpdate(ctx)
+func (s *mcpServer) update(ctx context.Context, request *mcp.CallToolRequest, input mcpProjectInput) (*mcp.CallToolResult, mcpUpdate, error) {
+	ctx, operations, _, err := s.operationsFor(ctx, input.Project)
 	if err != nil {
 		return nil, mcpUpdate{}, mcpToolFailure(ctx, err)
 	}
-	var fingerprint, message strings.Builder
-	fmt.Fprintf(&fingerprint, "%s\n%s\n%s\n%d\n%s\n%d\n%s", plan.Kind, plan.HeadCommit, plan.FromAssignmentID,
-		plan.FromAssignmentVersion, plan.ToAssignmentID, plan.ToAssignmentVersion, plan.Ref)
+	plan, err := operations.PrepareUpdate(ctx)
+	if err != nil {
+		return nil, mcpUpdate{}, mcpToolFailure(ctx, err)
+	}
+	localChecksDigest := sha256.Sum256(plan.localChecks)
+	fingerprint, err := marshalMCPFingerprint(struct {
+		APIURL                string            `json:"api_url"`
+		Root                  string            `json:"root"`
+		Kind                  updateKind        `json:"kind"`
+		HeadCommit            string            `json:"head_commit"`
+		FromAssignmentID      string            `json:"from_assignment_id"`
+		FromAssignmentVersion int               `json:"from_assignment_version"`
+		ToAssignmentID        string            `json:"to_assignment_id"`
+		ToAssignmentVersion   int               `json:"to_assignment_version"`
+		Ref                   string            `json:"ref"`
+		ArchiveSHA256         string            `json:"archive_sha256"`
+		LocalChecksSHA256     string            `json:"local_checks_sha256"`
+		Operations            []updateOperation `json:"operations"`
+	}{
+		APIURL:                clientBaseURL(operations.client),
+		Root:                  plan.Root,
+		Kind:                  plan.Kind,
+		HeadCommit:            plan.HeadCommit,
+		FromAssignmentID:      plan.FromAssignmentID,
+		FromAssignmentVersion: plan.FromAssignmentVersion,
+		ToAssignmentID:        plan.ToAssignmentID,
+		ToAssignmentVersion:   plan.ToAssignmentVersion,
+		Ref:                   plan.Ref,
+		ArchiveSHA256:         plan.course.ArchiveSHA256,
+		LocalChecksSHA256:     hex.EncodeToString(localChecksDigest[:]),
+		Operations:            plan.Operations,
+	})
+	if err != nil {
+		return nil, mcpUpdate{}, mcpToolFailure(ctx, err)
+	}
+	var message strings.Builder
 	switch plan.Kind {
 	case updateLessonTransition:
-		fmt.Fprintf(&message, text(ctx, "Перейти к следующему уроку в этой папке?\n\n%s v%d → %s v%d\n",
-			"Move this folder to the next lesson?\n\n%s v%d → %s v%d\n"),
-			plan.FromAssignmentID, plan.FromAssignmentVersion, plan.ToAssignmentID, plan.ToAssignmentVersion)
+		fmt.Fprintf(&message, text(ctx, "Перейти к следующему уроку в этой папке?\n\nПапка: %s\n%s v%d → %s v%d\n",
+			"Move this folder to the next lesson?\n\nFolder: %s\n%s v%d → %s v%d\n"),
+			plan.Root, plan.FromAssignmentID, plan.FromAssignmentVersion, plan.ToAssignmentID, plan.ToAssignmentVersion)
 	case updateLessonVersion:
-		fmt.Fprintf(&message, text(ctx, "Перейти на новую версию урока?\n\n%s v%d → v%d\n",
-			"Move to the new version of the lesson?\n\n%s v%d → v%d\n"),
-			plan.FromAssignmentID, plan.FromAssignmentVersion, plan.ToAssignmentVersion)
+		fmt.Fprintf(&message, text(ctx, "Перейти на новую версию урока?\n\nПапка: %s\n%s v%d → v%d\n",
+			"Move to the new version of the lesson?\n\nFolder: %s\n%s v%d → v%d\n"),
+			plan.Root, plan.FromAssignmentID, plan.FromAssignmentVersion, plan.ToAssignmentVersion)
 	case updateLocalChecks:
-		message.WriteString(text(ctx, "Добавить в проект конфигурацию публичных проверок?\n",
-			"Add the public checks configuration to the project?\n"))
+		fmt.Fprintf(&message, text(ctx, "Добавить в проект конфигурацию публичных проверок?\n\nПапка: %s\n",
+			"Add the public checks configuration to the project?\n\nFolder: %s\n"), plan.Root)
 	}
 	if len(plan.Operations) == 0 {
 		message.WriteString(text(ctx, "\nФайлы проекта не меняются.\n", "\nNo project file changes.\n"))
@@ -611,17 +890,16 @@ func (s *mcpServer) update(ctx context.Context, request *mcp.CallToolRequest, _ 
 		message.WriteString(text(ctx, "\nФайлы:\n", "\nFiles:\n"))
 	}
 	for _, operation := range plan.Operations {
-		fmt.Fprintf(&fingerprint, "\n%s %s", operation.Kind, operation.Path)
 		fmt.Fprintf(&message, "  %s %s\n", mcpOperationLabel(ctx, operation.Kind), operation.Path)
 	}
 	message.WriteString(text(ctx, "\nИзменения будут закоммичены в Git; прежнее состояние останется в истории.",
 		"\nThe changes are committed to Git; the previous state stays in history."))
-	confirmation, err := s.confirm(ctx, request, "update", fingerprint.String(), message.String())
+	confirmation, err := s.confirm(ctx, request, "update", fingerprint, message.String())
 	if err != nil || confirmation != nil {
 		return confirmation, mcpUpdate{}, err
 	}
 	var report bytes.Buffer
-	if err := s.operations(ctx).ApplyUpdate(ctx, plan, &report); err != nil {
+	if err := operations.ApplyUpdate(ctx, plan, &report); err != nil {
 		return nil, mcpUpdate{}, mcpToolFailure(ctx, err)
 	}
 	return nil, mcpUpdate{
@@ -646,13 +924,61 @@ func mcpOperationLabel(ctx context.Context, kind string) string {
 }
 
 // mcpConfirmationState is what a confirmation request carries to the retry
-// that answers it: which tool asked, and what exactly the learner was shown.
+// that answers it: which tool asked, a single-use nonce, and what exactly the
+// learner was shown.
 type mcpConfirmationState struct {
 	Tool        string `json:"tool"`
 	Fingerprint string `json:"fingerprint"`
+	Nonce       string `json:"nonce"`
 }
 
 const mcpConfirmationID = "confirm"
+
+func (s *mcpServer) issueConfirmationNonce() (string, error) {
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	nonce := hex.EncodeToString(raw)
+	now := time.Now()
+	s.confirmMu.Lock()
+	defer s.confirmMu.Unlock()
+	for id, expires := range s.pendingConfirms {
+		if now.After(expires) {
+			delete(s.pendingConfirms, id)
+		}
+	}
+	for len(s.pendingConfirms) >= mcpMaxPendingConfirmLocks {
+		var oldestID string
+		var oldestTime time.Time
+		for id, expires := range s.pendingConfirms {
+			if oldestID == "" || expires.Before(oldestTime) {
+				oldestID, oldestTime = id, expires
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(s.pendingConfirms, oldestID)
+	}
+	s.pendingConfirms[nonce] = now.Add(mcpConfirmationTTL)
+	return nonce, nil
+}
+
+func (s *mcpServer) consumeConfirmationNonce(nonce string) bool {
+	if nonce == "" {
+		return false
+	}
+	now := time.Now()
+	s.confirmMu.Lock()
+	defer s.confirmMu.Unlock()
+	expires, ok := s.pendingConfirms[nonce]
+	if !ok {
+		return false
+	}
+	delete(s.pendingConfirms, nonce)
+	return !now.After(expires)
+}
 
 // confirm asks the learner to confirm an action through elicitation, as a
 // multi round-trip tool result: the client asks the learner and calls the
@@ -665,15 +991,6 @@ func (s *mcpServer) confirm(
 	request *mcp.CallToolRequest,
 	tool, fingerprint, message string,
 ) (*mcp.CallToolResult, error) {
-	if identity, ok := ctx.Value(mcpGatewayIdentityKey{}).(string); ok {
-		current, err := readLocalMCPStatus(ctx)
-		if err != nil || current.State != "running" || mcpGatewayIdentity(current) != identity {
-			return nil, mcpFailure("changed_since_confirmation", text(ctx,
-				"Сервер урока остановлен, перезапущен или выбран другой проект. Ничего не сделано; прочитай status и повтори запрос.",
-				"The lesson server stopped, restarted, or changed project. Nothing was done; read status and repeat the request."))
-		}
-		fingerprint = identity + "\n" + fingerprint
-	}
 	answer, answered := request.Params.InputResponses[mcpConfirmationID]
 	if !answered {
 		if capabilities := request.ClientCapabilities(); capabilities == nil || capabilities.Elicitation == nil ||
@@ -682,7 +999,11 @@ func (s *mcpServer) confirm(
 				"этот клиент не умеет запрашивать подтверждение у человека; ничего не сделано. Выполните в терминале: `softpractice %s`",
 				"this client cannot ask a person to confirm; nothing was done. Run in a terminal: `softpractice %s`"), tool))
 		}
-		state, err := s.sealState(mcpConfirmationState{Tool: tool, Fingerprint: fingerprint})
+		nonce, err := s.issueConfirmationNonce()
+		if err != nil {
+			return nil, err
+		}
+		state, err := s.sealState(mcpConfirmationState{Tool: tool, Fingerprint: fingerprint, Nonce: nonce})
 		if err != nil {
 			return nil, err
 		}
@@ -695,7 +1016,7 @@ func (s *mcpServer) confirm(
 		}, nil
 	}
 	state, err := s.openState(request.Params.RequestState)
-	if err != nil || state.Tool != tool {
+	if err != nil || state.Tool != tool || !s.consumeConfirmationNonce(state.Nonce) {
 		return nil, mcpFailure("confirmation_invalid", text(ctx,
 			"подтверждение не относится к этому действию; ничего не сделано, вызовите инструмент заново",
 			"the confirmation does not belong to this action; nothing was done, call the tool again"))
@@ -748,12 +1069,13 @@ func (s *mcpServer) openState(sealed string) (mcpConfirmationState, error) {
 // mcpToolError is a tool error the agent can act on: a stable code, a
 // message for the person, and what the person has to do when it is theirs.
 type mcpToolError struct {
-	Code       string `json:"code"`
-	Message    string `json:"message"`
-	Action     string `json:"action,omitempty"`
-	HTTPStatus int    `json:"http_status,omitempty"`
-	APICode    string `json:"api_code,omitempty"`
-	SupportID  string `json:"support_id,omitempty"`
+	Code       string              `json:"code"`
+	Message    string              `json:"message"`
+	Action     string              `json:"action,omitempty"`
+	Projects   []mcpProjectSummary `json:"projects,omitempty"`
+	HTTPStatus int                 `json:"http_status,omitempty"`
+	APICode    string              `json:"api_code,omitempty"`
+	SupportID  string              `json:"support_id,omitempty"`
 }
 
 // Error is the JSON the tool result carries as its text.
@@ -772,6 +1094,10 @@ func mcpFailure(code, message string) error {
 // mcpToolFailure classifies err with the codes of `--json` errors and adds
 // what the person has to do for those that are theirs.
 func mcpToolFailure(ctx context.Context, err error) error {
+	var existing *mcpToolError
+	if errors.As(err, &existing) {
+		return existing
+	}
 	failure := &mcpToolError{Code: errorCode(err), Message: err.Error()}
 	var statusError *learnercli.HTTPError
 	if errors.As(err, &statusError) {
@@ -784,8 +1110,8 @@ func mcpToolFailure(ctx context.Context, err error) error {
 			"Ask the person to sign in from a terminal: `softpractice login`. This server does not start a sign-in.")
 	case "project_not_linked", "not_git_repository":
 		failure.Action = text(ctx,
-			"Запустите MCP-сервер в папке проекта урока или передайте её: `softpractice mcp --project DIR`.",
-			"Start the MCP server in the lesson project folder, or pass it: `softpractice mcp --project DIR`.")
+			"Укажите папку связанного Git-проекта урока в параметре `project`, вызовите `projects` для поиска доступных проектов или скачайте проект через `softpractice starter`.",
+			"Pass a linked lesson Git project folder in the `project` argument, call `projects` to discover available projects, or download one with `softpractice starter`.")
 	case "checks_not_published":
 		failure.Action = text(ctx,
 			"Попросите человека посмотреть команды в .softpractice/checks.json и запустить `softpractice check` в терминале.",
@@ -795,8 +1121,11 @@ func mcpToolFailure(ctx context.Context, err error) error {
 }
 
 func (s *mcpServer) taskResource(ctx context.Context, request *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-	ctx = s.context(ctx)
-	_, assignment, err := s.operations(ctx).Task(ctx)
+	ctx, operations, _, err := s.operationsFor(ctx, "")
+	if err != nil {
+		return nil, mcpToolFailure(ctx, err)
+	}
+	_, assignment, err := operations.Task(ctx)
 	if err != nil {
 		return nil, mcpToolFailure(ctx, err)
 	}
@@ -807,8 +1136,11 @@ func (s *mcpServer) taskResource(ctx context.Context, request *mcp.ReadResourceR
 }
 
 func (s *mcpServer) materialResource(ctx context.Context, request *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-	ctx = s.context(ctx)
-	snapshot, err := s.operations(ctx).Material(ctx, "")
+	ctx, operations, _, err := s.operationsFor(ctx, "")
+	if err != nil {
+		return nil, mcpToolFailure(ctx, err)
+	}
+	snapshot, err := operations.Material(ctx, "")
 	if err != nil {
 		return nil, mcpToolFailure(ctx, err)
 	}
