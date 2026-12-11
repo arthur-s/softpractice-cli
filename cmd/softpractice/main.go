@@ -111,7 +111,8 @@ func run(
 	args []string,
 	input io.Reader,
 	output, errorOutput io.Writer,
-) error {
+) (err error) {
+	defer func() { err = withSupportHint(ctx, err) }()
 	config, err := defaultConfigStore()
 	if err != nil {
 		return err
@@ -193,6 +194,7 @@ func run(
 	if err := validateRuntimeLanguage(settings.Language); err != nil {
 		return err
 	}
+	ctx = withSettings(ctx, settings)
 	if remaining[0] == "check" {
 		// Lessons without historical inputs check offline: an unusable API
 		// configuration matters only when the lesson declares prior revisions.
@@ -200,12 +202,11 @@ func run(
 		if store, err := learnercli.DefaultCredentialStore(); err == nil {
 			client, _ = learnercli.NewClient(settings.APIURL, store)
 		}
-		return checkProject(withSettings(ctx, settings), client, "", remaining[1:], output, errorOutput)
+		return checkProject(ctx, client, "", remaining[1:], output, errorOutput)
 	}
 	if _, err := learnercli.NewClient(settings.APIURL, learnercli.CredentialStore{}); err != nil {
 		return err
 	}
-	ctx = withSettings(ctx, settings)
 	store, err := learnercli.DefaultCredentialStore()
 	if err != nil {
 		return err

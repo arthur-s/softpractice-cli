@@ -153,6 +153,7 @@ func writeEvaluationMarkdown(ctx context.Context, output io.Writer, payload mach
 		fmt.Fprintf(output, text(ctx, "\nТехническая ошибка: `%s` на этапе `%s`, support ID `%s`.\n",
 			"\nTechnical error: `%s` at stage `%s`, support ID `%s`.\n"),
 			technical.ErrorCode, technical.Stage, technical.SupportID)
+		fmt.Fprintf(output, "%s\n", supportContactMessage(ctx))
 	}
 	if deterministic := result.Deterministic; deterministic != nil {
 		fmt.Fprintf(output, text(ctx, "\n## Автоматические проверки: %s\n\n", "\n## Automated checks: %s\n\n"),
